@@ -567,16 +567,20 @@ final class ChatStore {
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false) -> Gap {
         let new = new.publicRefusals()
         arrivedAt = .now
-        let before = (history, covered, self.hasMore)
+        let before = (history, covered, self.hasMore, awaitsCacheBaseline)
         defer {
-            if before != (history, covered, self.hasMore) { scheduleSave() }
+            if before != (history, covered, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
         if let h = span.history, let mine = history, h != mine {
+            let needsReload = (span.from ?? 0) > 0
+            if needsReload { flushCache() } // submit any valid old snapshot before clearing the store
             reset()
             history = h
-            if let from = span.from, from > 0 { return .reload } // the rest of a file we never saw from its start
+            awaitsCacheBaseline = needsReload
+            if needsReload { return .reload }
         }
+        if span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
         if let h = span.history { history = h }
         guard let to = span.to else {
             mergeNative(new, backlog: backlog, hasMore: hasMore)
@@ -1040,6 +1044,8 @@ final class ChatStore {
     /// Match the app snapshot cadence. Tail selection, encoding and comparison all happen on the disk queue.
     @ObservationIgnored private let cacheSaver = Throttle(gap: .seconds(60))
     @ObservationIgnored private var keepsCache = true
+    /// A continuation from a different history cannot replace the cached tail until a baseline arrives.
+    @ObservationIgnored private var awaitsCacheBaseline = false
 
     func flushCache() { cacheSaver.flush() }
 
@@ -1049,7 +1055,7 @@ final class ChatStore {
     }
 
     private func scheduleSave() {
-        guard keepsCache else { return }
+        guard keepsCache, !awaitsCacheBaseline else { return }
         cacheSaver.run { [weak self] in
             guard let self else { return }
             ChatCache.queueSave(key, items: items, hasMore: hasMore, history: history, covered: covered, in: cacheFolder)
@@ -1084,6 +1090,7 @@ final class ChatStore {
         let latest = latest.publicRefusals()
         arrivedAt = .now
         defer { newestArrived() }
+        awaitsCacheBaseline = false
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
         // between, if any). Not after another history: those seqs belong to the old file.
         let keep = span.history == nil || span.history == history ? items.filter { $0.seq > (span.to ?? .max) } : []

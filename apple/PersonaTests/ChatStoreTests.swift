@@ -96,6 +96,50 @@ struct ChatStoreTests {
         #expect(persisted.covered == 3)
     }
 
+    @Test(arguments: [false, true])
+    func replacingHistoryKeepsTheLastValidCacheUntilTheReplacementPageArrives(pendingOldSnapshot: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SessionKey(machineID: "cache", sessionID: "replacement")
+        let first = item(1, .text, text: "Old first item")
+        let second = item(2, .text, text: "Old second item")
+        ChatCache.save(key, items: [first], hasMore: false, history: "old", covered: 1, in: folder)
+        let store = ChatStore(key: key, cacheFolder: folder)
+        if pendingOldSnapshot {
+            // Leave a scheduled write that will read the store's state when it runs.
+            store.apply([second], span: ItemSpan(history: "old", from: 1, to: 2))
+        }
+
+        let partial = item(4, .text, text: "Partial replacement")
+        #expect(store.apply([partial], span: ItemSpan(history: "new", from: 3, to: 4)) == .reload)
+        #expect(store.items.isEmpty)
+        store.flushCache()
+        await CacheWrites.drain()
+        let firstReopen = ChatStore(key: key, cacheFolder: folder)
+        let oldItems = pendingOldSnapshot ? [first, second] : [first]
+        #expect(firstReopen.items == oldItems)
+        #expect(firstReopen.history == "old" && firstReopen.covered == oldItems.count)
+
+        // Another continuation arrived during the reload. It still cannot supply the missing baseline.
+        store.apply([partial], span: ItemSpan(history: "new", from: 3, to: 4))
+        store.flushCache()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder)?.items == oldItems)
+
+        let replacement = item(5, .text, text: "Replacement page")
+        store.replace(with: [replacement], hasMore: false, span: ItemSpan(history: "new", from: nil, to: 5))
+        store.flushCache()
+        await CacheWrites.drain()
+        let secondReopen = ChatStore(key: key, cacheFolder: folder)
+        #expect(secondReopen.items == [replacement])
+        #expect(secondReopen.history == "new" && secondReopen.covered == 5)
+
+        store.replace(with: [], hasMore: false, span: ItemSpan(history: "empty", from: nil, to: 0))
+        store.flushCache()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder) == nil, "a confirmed empty page invalidates the old disk cache")
+    }
+
     @Test func aQueuedChatRemovalHidesOldBytesAndFollowsOlderWrites() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

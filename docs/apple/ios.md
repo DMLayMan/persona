@@ -244,7 +244,9 @@ Chat page:
   The live chat tail and raw to-do list caches follow the app snapshot's one-minute write gap after the first save (#18818).
   The write queue skips identical JSON and keeps snapshots in submission order. Going to the background flushes both caches.
   A chat also flushes when its last subscriber leaves or its store is evicted. Opening while a live or prefetched chat
-  snapshot is waiting for disk restores that snapshot and its cursor from memory. The hub fills any gap after an unexpected exit.
+  snapshot is waiting for disk restores that snapshot and its cursor from memory. A continuation from a replacement
+  transcript keeps the previous cached tail until a baseline from the new transcript arrives. The hub fills any gap
+  after an unexpected exit.
   Eligibility is rechecked when queued work starts; a visible catch-up cannot apply after the last owner leaves or the store is replaced.
   Currently viewed chats rely on their subscriptions without duplicate fetches. When a subscription stops (the session's `rev` moved since the
   chat's newest read was sent, or its `updated_at` is newer than the open chat's newest line, and no items came for 4 seconds), the chat fetches
