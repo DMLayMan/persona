@@ -42,7 +42,7 @@ nonisolated enum TodoSection: String, CaseIterable, Sendable {
         case .check: String(localized: "Check and Close [To-do Sections]")
         case .pr: String(localized: "PR to Merge")
         case .other: String(localized: "Other Open")
-        case .shelved: String(localized: "Shelved")
+        case .shelved: StateName.todoInactive
         case .done: String(localized: "Done [To-do Sections]")
         case .cancelled: String(localized: "Canceled")
         }

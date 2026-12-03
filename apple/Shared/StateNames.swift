@@ -101,7 +101,8 @@ nonisolated enum StateName: String, CaseIterable, Sendable {
     static var todoSomeday: String {
         kept("todoSomeday") { interfaceText("Someday [State Names]") } // perf-ok: resolved once per locale
     }
-    /// The mark on a to-do nothing has moved on for 48 hours: a flag in its section, not a section.
+    /// The word for to-dos with no progress for 48 hours and nothing running: a row mark in the newer list,
+    /// a section heading in the earlier list, and a summary row in the Assistant's In Progress tray.
     static var todoInactive: String {
         kept("todoInactive") { interfaceText("Inactive [State Names]") } // perf-ok: resolved once per locale
     }

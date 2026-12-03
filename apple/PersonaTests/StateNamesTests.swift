@@ -72,6 +72,14 @@ struct StateNamesTests {
         #expect(PersonaState.needsYou.title == "需要你" && SessionStatus.blocked.label == "需要你")
     }
 
+    /// Runs in the scheme's zh-Hans and can also run on its own with `-testLanguage en` or `-testLanguage ja`.
+    @Test func inactiveSectionUsesTheWebWording() {
+        let titles = ["en": "Inactive", "zh-Hans": "暂无进展", "ja": "動きなし"]
+        let language = AppLanguage.resolve(interfaceTextLocale.identifier)
+        #expect(TodoSection.shelved.title == titles[language])
+        #expect(TodoSection.shelved.title == StateName.todoInactive)
+    }
+
     @Test func areDefinedOnce() throws {
         let words = Set(Self.names + Self.old)
         let again = try Self.zh().filter { key, value in
