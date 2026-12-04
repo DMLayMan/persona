@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -76,6 +78,7 @@ type ExtensionView struct {
 	Source             string              `json:"source,omitempty"` // builtin | hub.json | installed
 	Enabled            bool                `json:"enabled"`
 	Description        string              `json:"description,omitempty"`
+	Clients            []string            `json:"clients,omitempty"`
 	IconURL            string              `json:"icon_url,omitempty"`
 	Downloads          *int64              `json:"downloads,omitempty"`
 	DownloadsUpdatedAt string              `json:"downloads_updated_at,omitempty"`
@@ -214,6 +217,8 @@ type extensions struct {
 	dir      string      // the hub's data directory
 	root     string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg      *extension.Registry
+	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
+	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
 	// lines reach the extension's log through its Observe).
 	logf, journal func(string, ...any)
@@ -401,7 +406,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	m := p.Full
 	l := ps.h.contextLang(ctx)
 	v := ExtensionView{ID: p.Record.ID, Name: p.L10n.Name(l, m.Name), Kind: m.Kind(), Version: p.Record.Version, Source: p.Record.Source,
-		Enabled: p.Record.Enabled, Description: p.L10n.Description(l, m.Description), Contributes: m.Contributions(), Warnings: p.WarningTexts(l)}
+		Enabled: p.Record.Enabled, Description: p.L10n.Description(l, m.Description), Clients: m.Clients, Contributes: m.Contributions(), Warnings: p.WarningTexts(l)}
 	if c, ok := p.Legacy.(ExtensionConfig); ok {
 		v.Kind, v.Version = c.Kind, ""
 	}
@@ -600,6 +605,10 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
+	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
+	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
+	// kb_search.
+	reg.Reserve("mcp_tools", prompts.ToolNames()...)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	if err := reg.AddBuiltin(cuaManifest(h), "", false); err != nil { // off until the user turns it on (computer.go)
 		h.logf("plugin cua: %v", err)
@@ -623,6 +632,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
 	loadErr := reg.Load(ctx)
+	ps.loadFailed.Store(loadErr != nil)
 	if loadErr != nil {
 		h.logf("plugins: %v", loadErr)
 		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
@@ -1367,7 +1377,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			params.Hub.URL, params.Hub.Token, params.Hub.Scopes = url, tok, scopes
 		}
 		for _, c := range conns {
-			if ps.h == nil || ps.h.connectors.Enabled(c.ID) {
+			if ps.h == nil || ps.h.connectorOnForProgram(c.ID) {
 				params.Active["connectors"] = append(params.Active["connectors"], c.ID)
 			}
 		}
@@ -1706,6 +1716,17 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	if readErr != nil {
 		h.logf("connectors: settings: %v", readErr)
 	}
+	// Until its saved switches apply, the connector is registered off; the program starting for it must not be told
+	// so (see connectorChange.registering).
+	ch.registering.Lock()
+	registered := false
+	endRegistration := func() {
+		if !registered {
+			registered = true
+			ch.registering.Unlock()
+		}
+	}
+	defer endRegistration()
 	h.yieldOwnConnector(c.ID())
 	if h.connectors.Get(c.ID()) == nil {
 		h.connectors.StartOff(c.ID()) // apply the saved preferences before it can run
@@ -1715,6 +1736,7 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 		return err
 	}
 	h.restoreConnectorPreferences(c, cs, readErr, ch)
+	endRegistration()
 	if c.ID() == "github" {
 		h.clearGitHubExtToken()
 		if readErr == nil {
@@ -1772,15 +1794,21 @@ func hubLocalURL(listen string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// roleChanged restarts the plugins that run something for the group's center (connectors, a part of the API): they
-// got this hub's role at initialize (extension.HubInfo.Role), and a member leaves that work to the center.
+// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role.
+// Local voice extensions are intentionally kept warm in standby: while a mesh member forwards voice traffic to the
+// primary hub when the primary is healthy, keeping the enabled local voice process running lets the member fall back
+// immediately with zero cold-start delay if the primary hub is unreachable or its voice extension is unavailable.
+// Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
 func (ps *extensions) roleChanged(ctx context.Context) {
 	if ps == nil {
 		return
 	}
 	runCtx := ps.runtimeContext(ctx)
 	for _, p := range ps.reg.List() {
-		if !p.Record.Enabled || p.Problem != "" || len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
+		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
 			continue
 		}
 		if hp := ps.get(p.Record.ID); hp != nil && hp.proc != nil {

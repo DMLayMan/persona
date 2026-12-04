@@ -84,10 +84,14 @@ async function enableLens(page: Page) {
   });
 }
 
+async function openGrouping(page: Page) {
+  const menu = page.locator('[data-sidebar-agents] [data-testid="agents-list-menu"]').first();
+  await menu.waitFor({ state: "visible" });
+  await menu.click();
+}
+
 async function openCodeProjects(page: Page) {
-  const grouping = page.locator('button[aria-haspopup="menu"][aria-label^="Group agents by: "]').first();
-  await grouping.waitFor({ state: "visible" });
-  await grouping.click();
+  await openGrouping(page);
   await page.getByRole("menuitemradio", { name: "Code projects", exact: true }).click();
   await expect(page.locator("[data-code-project-other]")).toBeVisible();
 }
@@ -112,8 +116,7 @@ test("switches both ways with stable conversation URL, actions and live rows", a
   hub.pushAgentTitle("App Agent renamed live");
   await expect(page.locator("[data-sidebar-root]")).toContainText("App Agent renamed live");
 
-  const grouping = page.locator('button[aria-haspopup="menu"][aria-label^="Group agents by: "]').first();
-  await grouping.click();
+  await openGrouping(page);
   await page.getByRole("menuitemradio", { name: "By machine", exact: true }).click();
   await expect(page.locator("[data-code-project-other]")).toHaveCount(0);
   await expect(page.locator("a[href='/persona/conversation-app']")).toBeVisible();

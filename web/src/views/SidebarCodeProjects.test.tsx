@@ -6,9 +6,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
-  window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
+  window.matchMedia ??= ((query: string) => ({ get matches() { return query === "(max-width: 1023px)" && viewport.narrow; }, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const arrange = vi.hoisted(() => ({ down: vi.fn((_event: unknown, _rows: () => unknown) => {}), preload: vi.fn(() => {}) }));
+const viewport = vi.hoisted(() => ({ narrow: false }));
 vi.mock("./assistant/hold-arrange-trigger", () => ({
   holdArrangeDown: arrange.down,
   preloadHoldArrange: arrange.preload,
@@ -19,7 +20,9 @@ import { SESSIONS_AGENTS_ONLY_FEATURE } from "../lib/runtime-list";
 import { CODE_PROJECTS_LABS_KEY } from "../lib/code-projects-preferences";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
+import type { Route } from "../lib/router";
 import { Sidebar } from "./Sidebar";
+import { checkedGrouping, chooseGroupingFromMenu, offeredGroupings } from "./sidebar-grouping.testkit";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,18 +84,8 @@ const allConversationLinks = (id: string) => [...document.querySelectorAll<HTMLA
 let host: HTMLDivElement;
 let root: Root;
 
-const grouping = () => host.querySelector<HTMLButtonElement>(`button[aria-haspopup="menu"][aria-label^="${t("sidebar.grouping_header")}: "]`);
-async function openGrouping() {
-  await act(async () => grouping()!.click());
-}
-function choice(label: string) {
-  return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) => b.textContent === label);
-}
 async function choose(label: string) {
-  await openGrouping();
-  const item = choice(label);
-  expect(item).toBeTruthy();
-  await act(async () => item!.click());
+  await chooseGroupingFromMenu(label, host);
   await flush();
 }
 const repoChats = () => [...host.querySelectorAll<HTMLElement>("[data-code-project-chats]")];
@@ -100,7 +93,9 @@ const other = () => host.querySelector<HTMLElement>("[data-code-project-other]")
 const conversationTitlesWithin = (el: Element | null | undefined) =>
   [...(el?.querySelectorAll<HTMLElement>("a[href^='/persona/']") ?? [])].map((a) => a.getAttribute("href"));
 
-async function render(paged: boolean, labs = true) {
+async function render(paged: boolean, labs = true, options: { dimensions?: boolean; narrow?: boolean; route?: Route } = {}) {
+  viewport.narrow = options.narrow ?? false;
+  const route = options.route ?? { name: "persona", sid: chatApp.session_id };
   localStorage.setItem("persona.agentGrouping", "machine");
   if (labs) localStorage.setItem(CODE_PROJECTS_LABS_KEY, "1");
   const fetch = vi.fn((input: string) => {
@@ -146,10 +141,13 @@ async function render(paged: boolean, labs = true) {
     connect();
     const socket = FakeSocket.all.at(-1)!;
     socket.open();
-    socket.push({ type: "hello", features: paged ? ["sessions_list", "sessions_lookup", SESSIONS_AGENTS_ONLY_FEATURE, "sessions_todo"] : [] });
+    socket.push({ type: "hello", features: [
+      ...(paged ? ["sessions_list", "sessions_lookup", SESSIONS_AGENTS_ONLY_FEATURE, "sessions_todo"] : []),
+      ...(options.dimensions ? ["sessions_dimensions"] : []),
+    ] });
   });
   await flush();
-  act(() => root.render(<Sidebar route={{ name: "persona", sid: chatApp.session_id }} onSearch={() => {}} onNewAgent={() => {}} />));
+  act(() => root.render(<Sidebar route={route} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
   return fetch;
 }
@@ -160,6 +158,7 @@ beforeEach(() => {
   arrange.down.mockReset();
   arrange.preload.mockReset();
   failTodoRead = false;
+  viewport.narrow = false;
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   host = document.createElement("div");
@@ -180,10 +179,9 @@ for (const paged of [false, true]) {
     it("keeps Labs off unchanged, then switches without losing rows, routes, selection or the ordinary grouping", async () => {
       const fetch = await render(paged, false);
       expect(conversationLink(chatApp.session_id)).toBeTruthy();
-      expect(grouping()!.textContent).toBe(t("lib-agent-groups.by_machine"));
-      await openGrouping();
-      expect(choice(t("lib-agent-groups.by_code_projects"))).toBeUndefined();
-      await act(async () => grouping()!.click());
+      expect(await checkedGrouping(host)).toBe(t("lib-agent-groups.by_machine"));
+      const offeredBeforeLabs = await offeredGroupings(host);
+      expect(offeredBeforeLabs.labels).not.toContain(t("lib-agent-groups.by_code_projects"));
 
       localStorage.setItem(CODE_PROJECTS_LABS_KEY, "1");
       window.dispatchEvent(new StorageEvent("storage", { key: CODE_PROJECTS_LABS_KEY, newValue: "1" }));
@@ -287,6 +285,29 @@ it("does not place from cached task links after a failed refresh and offers retr
   const retry = [...host.querySelectorAll("button")].find((button) => button.textContent === t("sidebar.retry"))!;
   failTodoRead = false;
   await act(async () => retry.click());
+  await flush();
+  await vi.waitFor(() => expect(repoChats()).toHaveLength(2));
+});
+
+it("keeps Pending in the narrow Agents drawer after the browser was switched on", async () => {
+  await render(false, true, { dimensions: true });
+  const codeProjectsAction = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("lib-agent-groups.by_code_projects")}"]`);
+  const allAction = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("work-entry.all")}"]`);
+  await vi.waitFor(() => expect(codeProjectsAction()).toBeTruthy());
+  await act(async () => codeProjectsAction()!.click());
+  await vi.waitFor(() => expect(repoChats()).toHaveLength(2));
+
+  // The same mounted Sidebar follows navigation to the narrow full-page Agents route. The earlier browser choice
+  // must not hide both Pending and the Agents block that this route deliberately does not draw in the drawer.
+  viewport.narrow = true;
+  act(() => root.render(<Sidebar route={{ name: "agent-list" }} onSearch={() => {}} onNewAgent={() => {}} />));
+  await flush();
+  expect(host.textContent).toContain(t("work-entry.pending"));
+  expect(host.querySelector("[data-sidebar-agents]")).toBeNull();
+  expect(codeProjectsAction()).toBeNull();
+  expect(allAction()).toBeNull();
+
+  act(() => root.render(<Sidebar route={{ name: "persona", sid: chatApp.session_id }} onSearch={() => {}} onNewAgent={() => {}} />));
   await flush();
   await vi.waitFor(() => expect(repoChats()).toHaveLength(2));
 });
