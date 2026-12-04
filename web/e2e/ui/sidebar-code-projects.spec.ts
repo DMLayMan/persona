@@ -163,7 +163,7 @@ test("shows the reversible Labs switch in light and dark", async ({ page }, test
   await card.scrollIntoViewIfNeeded();
   for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
-    await page.screenshot({ path: testInfo.outputPath(`code-projects-labs-${theme}.png`), fullPage: false });
+    await card.screenshot({ path: testInfo.outputPath(`code-projects-labs-${theme}.png`) });
   }
 });
 
