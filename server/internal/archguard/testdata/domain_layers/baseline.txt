@@ -19,7 +19,7 @@
 # These packages predate the rules; their counts only fall; do not copy their shapes. Copy server/internal/domainkit,
 # server/internal/agentref and its adapter, and the compliant twins in
 # server/internal/archguard/testdata/domainrules/planted (assistant/fleetcount and its adapter), or start with
-# python3 scripts/gen/new_domain_slice.py. assistant/chatsearch depends on impure packages (prompts, transcript, lazyre, compat, proto, the
+# python3 scripts/gen/new_domain_slice.py. chatsearch depends on impure packages (prompts, transcript, lazyre, compat, proto, the
 # SDK's wire and golang.org/x/text): its imports stay frozen here until it is converted.
 cmd/persona-link app-named-primitive 1
 internal/agents app-exported-record 23
@@ -28,7 +28,7 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 91
+internal/assistant app-exported-record 87
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
@@ -61,13 +61,8 @@ internal/assistant app-named-primitive taskWorkflowKind #12286
 internal/assistant/agentnaming app-exported-record 1
 internal/assistant/archiverecovery app-exported-record 3
 internal/assistant/archiverecovery app-named-primitive 1
+internal/assistant/attachments app-exported-record 1
 internal/assistant/availability app-exported-record 3
-internal/assistant/chatsearch core-collection 4
-internal/assistant/chatsearch core-constructor 5
-internal/assistant/chatsearch core-package-var 15
-internal/assistant/chatsearch core-primitive-field 1
-internal/assistant/chatsearch core-primitive-signature 11
-internal/assistant/chatsearch core-test-package 1
 internal/assistant/convswitch app-exported-record 9
 internal/assistant/durablehistory app-exported-record 2
 internal/assistant/feed app-exported-record 2
@@ -79,11 +74,14 @@ internal/assistant/kblark app-exported-record Minute #13449
 internal/assistant/kblark app-exported-record Result #13449
 internal/assistant/kernel app-exported-record 1
 internal/assistant/knowledge app-exported-record 1
-internal/assistant/models app-exported-record 86
+internal/assistant/models app-exported-record 85
 internal/assistant/models app-named-primitive 1
 internal/assistant/navprefs app-exported-record 4
 internal/assistant/northstar app-exported-record 11
+internal/assistant/notifygate app-exported-record 1
 internal/assistant/outboundtext app-exported-record 4
+internal/assistant/ownconfig app-exported-record 2
+internal/assistant/ownercard app-exported-record 8
 internal/assistant/ownerstyle app-exported-record 2
 internal/assistant/readiness app-exported-record 7
 internal/assistant/repository app-exported-record 10
@@ -92,6 +90,8 @@ internal/assistant/saved app-exported-record 8
 internal/assistant/saved app-named-primitive 1
 internal/assistant/schedule app-exported-record 22
 internal/assistant/schedule app-named-primitive 1
+internal/assistant/sessionreview app-exported-record 1
+internal/assistant/task/gates app-exported-record 3
 internal/assistant/todo/conflict app-exported-record 2
 internal/assistant/todo/mergetrain app-exported-record 4
 internal/assistant/todo/mergetrain app-named-primitive 3
@@ -119,15 +119,22 @@ internal/assistant/undelivered app-exported-record 1
 internal/assistant/urgentcall app-exported-record 3
 internal/assistant/views app-exported-record 6
 internal/assistant/views app-named-primitive 1
+internal/assistant/workouts app-exported-record 3
 internal/assistantskills app-exported-record 11
 internal/botcard app-exported-record 26
 internal/botcard app-exported-record BotMenu #11639 #12964
 internal/botcard app-named-primitive 1
 internal/botport app-exported-record 1
-internal/builtinext app-exported-record 3
+internal/builtinext app-exported-record 2
 internal/bus app-exported-record 3
 internal/channel app-exported-record 25
 internal/channel app-named-primitive 10
+internal/chatsearch core-collection 4
+internal/chatsearch core-constructor 5
+internal/chatsearch core-package-var 14
+internal/chatsearch core-primitive-field 1
+internal/chatsearch core-primitive-signature 11
+internal/chatsearch core-test-package 1
 internal/claudeplugin app-exported-record 4
 internal/claudeplugin app-named-primitive 1
 internal/cliport app-exported-record 1
@@ -234,8 +241,6 @@ internal/modules/screen-share/vncbench app-named-primitive 1
 internal/modules/voice app-exported-record 6
 internal/modules/voice app-named-primitive 4
 internal/modules/voice/voicetest app-exported-record 2
-internal/modules/volc app-exported-record 3
-internal/modules/volc/volctest app-exported-record 6
 internal/moduleswitch app-exported-record 1
 internal/netaddr app-exported-record 1
 internal/netaddr app-named-primitive 2

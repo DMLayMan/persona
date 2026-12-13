@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,7 +76,7 @@ type updateRecord struct {
 	Commit      string                    `json:"commit,omitempty"`
 	Backup      *update.DevelopmentBackup `json:"backup,omitempty"`
 	// Layers is the status layers' result at the end of this update (one entry per hub, manager and computer).
-	Layers []updatelayers.Summary `json:"layers,omitempty"`
+	Layers []assistantwire.UpdateLayerSummary `json:"layers,omitempty"`
 }
 
 // updateSettings are kept in Postgres (settings hub_update).
@@ -95,6 +96,7 @@ type updateSettings struct {
 	AutoUpdateNodes            *bool          `json:"auto_update_nodes,omitempty"` // nil: use the startup configuration
 	Auto                       *bool          `json:"auto,omitempty"`              // nil: on (the default)
 	AutoNoticeSeen             bool           `json:"auto_notice_seen"`
+	HideUpdateNotice           bool           `json:"hide_update_notice,omitempty"`
 	Bad                        []int64        `json:"bad,omitempty"` // builds that went back: not installed automatically again
 	History                    []updateRecord `json:"history,omitempty"`
 }
@@ -155,7 +157,7 @@ type updater struct {
 	layerSince  updatelayers.Since
 	layerEpoch  string
 	layerRev    int
-	lastLayers  updatelayers.Layers
+	lastLayers  assistantwire.UpdateLayers
 	blocked     error  // why release cannot be installed here (unreplaced), as of when it was read; nil when it can
 	newestImage string // a Docker hub: the newest release tag of its image
 	lastCheck   time.Time
@@ -173,7 +175,9 @@ type updater struct {
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
 	upgradeFor          *update.Published       // the selection the checks belong to
 	upgradeProblem      string                  // localized key for a declared check that could not run
-	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	clientConfirmation  *clientConfirmation
+	lastClientNotice    map[clientImpact]struct{}
+	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
 
@@ -932,34 +936,36 @@ func (u *updater) setLocked(state, progress, errText string) {
 
 // updateView is GET /api/v1/hub/update.
 type updateView struct {
-	CanCancel       bool                      `json:"can_cancel"`
-	Cancelling      bool                      `json:"cancelling"`
-	SupportsPreview bool                      `json:"supports_preview"`
-	Source          string                    `json:"source"`
-	Development     *developmentView          `json:"development,omitempty"`
-	Backup          *update.DevelopmentBackup `json:"backup,omitempty"`
-	Version         string                    `json:"version"`
-	Build           int64                     `json:"build"`
-	Channel         string                    `json:"channel"`
-	CanUpdate       bool                      `json:"can_update"`
-	Why             string                    `json:"why_not,omitempty"`
-	Latest          *latestView               `json:"latest,omitempty"`
-	State           string                    `json:"state"`
-	Progress        string                    `json:"progress,omitempty"`
-	Busy            []busyItem                `json:"busy"`
-	Error           string                    `json:"error,omitempty"`
-	Auto            bool                      `json:"auto"`
-	AutoUpdateNodes bool                      `json:"auto_update_nodes"`
-	AutoNotice      bool                      `json:"auto_notice"`
-	LastCheck       *time.Time                `json:"last_check,omitempty"`
-	Confirmed       bool                      `json:"confirmed"`
-	Image           *imageView                `json:"image,omitempty"` // a Docker hub's image
+	CanCancel        bool                      `json:"can_cancel"`
+	Cancelling       bool                      `json:"cancelling"`
+	SupportsPreview  bool                      `json:"supports_preview"`
+	Source           string                    `json:"source"`
+	Development      *developmentView          `json:"development,omitempty"`
+	Backup           *update.DevelopmentBackup `json:"backup,omitempty"`
+	Version          string                    `json:"version"`
+	Build            int64                     `json:"build"`
+	Channel          string                    `json:"channel"`
+	CanUpdate        bool                      `json:"can_update"`
+	Why              string                    `json:"why_not,omitempty"`
+	Latest           *latestView               `json:"latest,omitempty"`
+	State            string                    `json:"state"`
+	Progress         string                    `json:"progress,omitempty"`
+	Busy             []busyItem                `json:"busy"`
+	Error            string                    `json:"error,omitempty"`
+	Auto             bool                      `json:"auto"`
+	AutoUpdateNodes  bool                      `json:"auto_update_nodes"`
+	AutoNotice       bool                      `json:"auto_notice"`
+	HideUpdateNotice bool                      `json:"hide_update_notice"`
+	LastCheck        *time.Time                `json:"last_check,omitempty"`
+	Confirmed        bool                      `json:"confirmed"`
+	Image            *imageView                `json:"image,omitempty"` // a Docker hub's image
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+	ConfirmClientCompat string                      `json:"confirm_client_compat,omitempty"`
 	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
 	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
-	Layers *updatelayers.RedactedLayers `json:"layers,omitempty"`
+	Layers *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
 
 	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
 	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
@@ -1002,7 +1008,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 	v := updateView{SupportsPreview: true, Version: u.h.version, Build: u.h.build.Number, Channel: u.h.build.Channel, CanUpdate: selfUpdates,
 		CanCancel: u.attempt != nil, Cancelling: u.attempt != nil && u.attempt.cancelling,
 		State: u.state, Progress: u.progress, Busy: u.busy, Error: u.errText, Auto: u.settings.auto() && selfUpdates,
-		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, Confirmed: u.confirmed,
+		AutoNotice: selfUpdates && !u.settings.AutoNoticeSeen, HideUpdateNotice: u.settings.HideUpdateNotice, Confirmed: u.confirmed,
 		AutoUpdateNodes: u.nodesEnabledLocked(), UpdateURL: source.url, UpdateFrom: source.from, UpdateProxy: proxyShown(source.proxy),
 		Process: u.h.process(time.Now())}
 	if p := u.developmentProgress; p != nil && p.Phase == u.state {
@@ -1011,7 +1017,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.DevelopmentProgress = &progress
 	}
 	v.Source = "release"
-	rl := u.layersLocked(time.Now(), managers, nodes).Redacted()
+	rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
 	v.Layers = &rl
 	v.Backup = u.settings.DevelopmentBackup
 	dv := &developmentView{Configured: u.developmentAvailable(), Branch: "main", CurrentCommit: u.h.build.Commit,
@@ -1063,6 +1069,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
 			v.Latest.BackupID = r.Development.BackupID
 			v.Latest.Newer = u.candidateNewer(r)
+			if v.Latest.Newer && r.Source == "" {
+				v.Latest.Notes = su(l, "compatibility_after_build")
+			}
 			v.Latest.Bad = v.Latest.Bad || slices.Contains(u.settings.DevelopmentBad, r.Development.Commit)
 			if r.Manifest.Ancestors != "" {
 				v.Latest.Held = u.developmentHold(r.Manifest)
@@ -1089,8 +1098,11 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		}
 	}
 	v.Upgrade = u.upgradeStatus
+	if v.CanUpdate {
+		v.ConfirmClientCompat = u.confirmationTokenLocked()
+	}
 	v.State = controlledUpdateState(v.State, v.Upgrade)
-	if u.candidateBlockedLocked(u.release) {
+	if v.Upgrade != nil && v.Upgrade.Attempt == nil && v.Upgrade.Risk == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false
 		v.Error = su(l, "upgrade_checks_blocked")
 		if u.upgradeProblem != "" {

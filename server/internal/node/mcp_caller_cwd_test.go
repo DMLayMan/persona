@@ -43,16 +43,22 @@ func TestMCPCallerCwdFromProcessRecord(t *testing.T) {
 	}
 }
 
-func TestMCPCallRelayPreservesFoldAttribution(t *testing.T) {
+func TestMCPCallRelayPreservesDiscoveryAttribution(t *testing.T) {
 	n, hub := runtimeNode(t)
 	ask := mcpRelay(t, n, hub)
-	for _, via := range []string{"", assistantwire.MCPCallViaFold, "unknown"} {
+	for _, via := range []assistantwire.MCPCallVia{"", assistantwire.MCPCallViaFold, assistantwire.MCPCallViaDiscovered, "unknown"} {
 		req := mcpCall(true, "chat")
 		req["via"] = via
+		req["client_schema_hash"] = "example-digest"
+		req["client_schema_compact"] = true
+		req["client_schema_sota"] = true
 		got := ask(req)
-		if via == assistantwire.MCPCallViaFold {
-			if got["via"] != via {
-				t.Fatalf("mcp.call lost fold attribution: %v", got)
+		if got["client_schema_hash"] != "example-digest" || got["client_schema_compact"] != true || got["client_schema_sota"] != true {
+			t.Fatalf("missing schema metadata: %v", got)
+		}
+		if via.Valid() {
+			if got["via"] != string(via) {
+				t.Fatalf("mcp.call lost %s attribution: %v", via, got)
 			}
 		} else if _, exists := got["via"]; exists {
 			t.Fatalf("unexpected attribution for %q: %v", via, got)

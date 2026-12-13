@@ -14,10 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/githubport"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/modapi"
+	_ "github.com/nwverse/persona/server/internal/modules/all" // link the built-in manifests and providers for the catalog
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -134,11 +136,17 @@ func TestCapabilityCatalogFollowsPublishedModuleSwitch(t *testing.T) {
 	check(true, assistantwire.CapabilityStateAvailable)
 }
 
-func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
-	id := builtinext.CacheMonitorID
-	if _, compiled := builtinext.CacheMonitorExtension(moduleswitch.Set{}); !compiled {
-		t.Skip("cache monitor not linked in this build")
+func TestGitHubCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
+	if githubport.Factory(moduleswitch.Set{}) == nil {
+		t.Skip("GitHub not linked in this build")
 	}
+	id := githubwire.ID
+	checkHostedCapabilityLifecycle(t, id, "connector", assistant.ModuleSwitch{},
+		assistant.ModuleSwitch{}, true, assistantwire.CapabilityStateNeedsSetup)
+}
+
+func checkHostedCapabilityLifecycle(t *testing.T, id, kind string, firstSaved, secondSaved assistant.ModuleSwitch, secondOn bool, onState assistantwire.CapabilityState) {
+	t.Helper()
 	start := func(manager string, saved assistant.ModuleSwitch) *assistant.Service {
 		t.Helper()
 		st := &platformtest.MemStore{}
@@ -166,8 +174,8 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 		return svc
 	}
 	const first, second = "first-manager", "second-manager"
-	a := start(first, assistant.ModuleSwitch{Enabled: []string{id}})
-	b := start(second, assistant.ModuleSwitch{})
+	a := start(first, firstSaved)
+	b := start(second, secondSaved)
 
 	request := func(svc *assistant.Service, manager, method, path, body string, out any) {
 		t.Helper()
@@ -184,7 +192,7 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 		var mods assistantwire.ModuleSwitchView
 		request(svc, manager, http.MethodGet, assistantwire.ModulesPath, "", &mods)
 		var detail assistantwire.CapabilityDetail
-		request(svc, manager, http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/extension/"+id, "", &detail)
+		request(svc, manager, http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/"+kind+"/"+id, "", &detail)
 		got := detail.Item.ModuleLifecycle
 		if got == nil || got.ModuleID.String() != id || !got.Compiled || got.Enabled != on || got.Loaded != on ||
 			got.Loaded != slices.Contains(mods.Loaded, id) || !got.HotReload || got.HotReload != slices.Contains(mods.HotReload, id) ||
@@ -206,12 +214,16 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 			t.Fatalf("catalog contains %d entries for %s on %s", count, id, manager)
 		}
 	}
-	assertLifecycle(a, first, true, assistantwire.CapabilityStateAvailable)
-	assertLifecycle(b, second, false, assistantwire.CapabilityStateModuleOff)
+	assertLifecycle(a, first, true, onState)
+	secondState := assistantwire.CapabilityStateModuleOff
+	if secondOn {
+		secondState = onState
+	}
+	assertLifecycle(b, second, secondOn, secondState)
 	for _, on := range []bool{false, true} {
 		state, expected := "disabled", assistantwire.CapabilityStateModuleOff
 		if on {
-			state, expected = "enabled", assistantwire.CapabilityStateAvailable
+			state, expected = "enabled", onState
 		}
 		var receipt assistantwire.ModuleSwitchView
 		request(a, first, http.MethodPut, assistantwire.ModulesPath, `{"module":"`+id+`","state":"`+state+`"}`, &receipt)
@@ -219,6 +231,6 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 			t.Fatalf("%s receipt = %+v", state, receipt)
 		}
 		assertLifecycle(a, first, on, expected)
-		assertLifecycle(b, second, false, assistantwire.CapabilityStateModuleOff)
+		assertLifecycle(b, second, secondOn, secondState)
 	}
 }

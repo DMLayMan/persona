@@ -10,7 +10,7 @@ import { conversationChannel, useChannels } from "../../lib/channels";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../../lib/api";
-import { ago, activityOf } from "../../lib/format";
+import { ago, copyableSessionId, activityOf } from "../../lib/format";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { conversationPage } from "../../lib/conversation-page";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
@@ -33,7 +33,7 @@ import { t } from "../../i18n";
 import { ASSISTANT_SEARCH_FEATURE, markParts, mergeSearch, useAssistantSearch, type AssistantSearchHit } from "../../lib/assistant-search";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { saveRecentTaskChats } from "../../lib/recent-task-chats";
-import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
+import { useRecentChatsSetting } from "../display-placement-edits";
 import { composing } from "../../lib/send-history";
 import { useConversationArrange } from "../../lib/use-conversation-arrange";
 import { holdArrangeDown, preloadHoldArrange } from "./hold-arrange-trigger";
@@ -206,7 +206,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
     return index < 0 ? undefined : { first: index === 0, last: index === orderRows.length - 1, step: (by: -1 | 1) => step(s.session_id, by) };
   };
   const { main, days, archived } = useMemo(() => arrange(visible, assistant?.main, new Date(nowMs), conversationOrder), [visible, assistant?.main, nowMs, conversationOrder]);
-  const total = all.filter((s) => !s.archived).length;
+  const total = assistant?.sidebar?.unarchived_chat_count ?? all.filter((s) => !s.archived).length;
   // The top Archived chip counts the archived rows the current search/tag/origin scope leaves (the same bucket the
   // folded heading used); the chip itself is a view switch to /history/archived (#21060).
   const archivedCount = archived.length;
@@ -265,9 +265,9 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
 
   const loading = fetched === null && !error;
   const options = useMenu();
-  const recentCount = useRecentCount();
+  const recent = useRecentChatsSetting();
   // The sidebar's Recent, from here (#8324): "Show scheduled task chats" (the hub's, for all devices; only from a hub
-  // that has it) and how many it lists (this browser's), the same settings as Settings has.
+  // that has it) and how many it lists, the same settings as Settings has.
   const recentTaskChats = assistant?.recent_task_chats;
   const optionItems: MenuItem[] = [
     ...(conversationOrder?.length ? [{ key: "order-reset", label: t("conversation-order.order_reset"), icon: "clock" as const, onSelect: reset }] : []),
@@ -279,8 +279,8 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
         }]
       : []),
     {
-      key: "count", label: t("ui-look.recent_chats"), hint: String(recentCount), onSelect: () => {},
-      children: RECENT_COUNTS.map((n) => ({ key: `count-${n}`, label: String(n), radio: true, checked: n === recentCount, onSelect: () => setRecentCount(n) })),
+      key: "count", label: t("ui-look.recent_chats"), hint: recent.label(recent.count), onSelect: () => {},
+      children: recent.options.map((value) => ({ key: `count-${value}`, label: recent.label(value), radio: true, checked: value === recent.count, onSelect: () => recent.save(value) })),
     },
   ];
 
@@ -290,7 +290,7 @@ export function History({ origin, onToggleSidebar }: { origin?: string; onToggle
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{archivedView ? t("assistant-history.archived_chip") : filter === "external" ? t("shellswitch.external") : t("sidebar.all_chats")}</h1>
-          {total > 0 && !archivedView && (
+          {(total > 0 || assistant?.sidebar?.unarchived_chat_count === 0) && !archivedView && (
             <GroupCount n={total} label={t("sidebar.unarchived_chat_count", { count: total })} className="shrink-0" />
           )}
           <InfoTip name={t("sidebar.all_chats")} text={t("assistant-history.scope_help")} className="[@media(pointer:coarse)]:size-11" />
@@ -571,7 +571,7 @@ function ConvRow({ s, main, now, said, fit, order, onRename, onArchive, onEditTa
     ...(own ? [{ key: "rename", label: t("assistant-history.rename_ellipsis"), icon: "pencil" as const, onSelect: () => onRename(s) }] : []),
     // tags are user labels the main chat carries too; only the built-in supervisor keeps its copy-id-only menu
     ...(!builtIn ? [{ key: "tags", label: t("assistant-history.edit_tags_ellipsis"), icon: "tag" as const, onSelect: () => onEditTags(s) }] : []),
-    { key: "copy", label: t("assistant-history.copy_session_id"), icon: "copy", onSelect: () => void copyText(s.session_id) },
+    { key: "copy", label: t("assistant-history.copy_session_id"), icon: "copy", onSelect: () => void copyText(copyableSessionId(s)) },
     ...(own
       ? [s.archived
           ? { key: "unarchive", label: t("assistant-history.unarchive"), icon: "archive" as const, onSelect: () => onArchive(s, false) }

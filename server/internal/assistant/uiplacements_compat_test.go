@@ -21,7 +21,7 @@ import (
 
 // navigationHub keeps what the service broadcasts, whole.
 type navigationHub struct {
-	*fakeHub
+	Hub
 	mu   sync.Mutex
 	sent []map[string]any
 }
@@ -32,7 +32,7 @@ func (h *navigationHub) Broadcast(ctx context.Context, b Broadcast) {
 	h.mu.Lock()
 	h.sent = append(h.sent, m)
 	h.mu.Unlock()
-	h.fakeHub.Broadcast(ctx, b)
+	h.Hub.Broadcast(ctx, b)
 }
 
 func (h *navigationHub) take() []map[string]any {
@@ -45,7 +45,7 @@ func (h *navigationHub) take() []map[string]any {
 
 func navigationService(t *testing.T, st Store) (*Service, *navigationHub) {
 	t.Helper()
-	h := &navigationHub{fakeHub: &fakeHub{}}
+	h := &navigationHub{Hub: &fakeHub{}}
 	o := Options{Hub: h, Logf: testLogf(t)}
 	if st != nil {
 		o.Store = func() Store { return st }
@@ -184,9 +184,9 @@ func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
 		Dir: t.TempDir(), Pages: legacyPlaceSource{}, LegacyUIPlaces: legacyUIPlacementFeed,
 		Config: &extmgr.Config{}, Logf: testLogf(t),
 	})
-	ctx, cancel := context.WithCancel(t.Context())
+	runCtx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
-	go func() { stopped <- ext.Run(ctx) }()
+	go func() { stopped <- ext.Run(runCtx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -195,7 +195,7 @@ func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
 			t.Error("extensions Manager did not stop")
 		}
 	})
-	ctx, timeout := context.WithTimeout(ctx, 5*time.Second)
+	ctx, timeout := context.WithTimeout(runCtx, 5*time.Second)
 	defer timeout()
 	for _, path := range []string{"/api/v1/extensions/-/ui", "/api/v1/plugins/-/ui"} {
 		r := httptest.NewRequest(http.MethodGet, path+"?pages_overview=1", nil).WithContext(ctx)

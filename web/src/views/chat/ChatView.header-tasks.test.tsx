@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openAgentMore } from "../../test/agent-menu";
 import { REVIEW_FEATURE, type Item, type Session } from "../../lib/types";
+import { uIPlacementEntryVariantID, uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
 
 // a phone (under 640 px, touch) or a desktop (a mouse), as the test says
 const media = vi.hoisted(() => {
@@ -26,6 +27,13 @@ const media = vi.hoisted(() => {
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", loadingEarlier: false }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
+const managed = vi.hoisted(() => ({
+  value: undefined as ReturnType<typeof import("../../lib/ui-placements-client").usePublicUIPlacements>,
+}));
+vi.mock("../../lib/ui-placements-client", async (original) => ({
+  ...(await original<typeof import("../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => managed.value,
+}));
 
 const { ChatView, Header } = await import("./ChatView");
 const { chooseManager } = await import("../../lib/manager-choice");
@@ -59,6 +67,7 @@ const openHeaderMenu = async () => {
 beforeEach(async () => {
   await initI18n("zh-Hans");
   media.headerWidth = 0;
+  managed.value = undefined;
   const offsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")!.get!;
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
     return this.tagName === "HEADER" ? media.headerWidth || (media.phone ? 390 : 640) : offsetWidth.call(this);
@@ -95,8 +104,8 @@ describe("the single-Agent header menu", () => {
     openAgentMore();
     const children = labels().slice(top.length);
     expect(children).toEqual([
-      t("chat-chatview.share"), t("chat-chatview.files"), "Git", t("chat-chatview.mute"), t("chat-chatview.link_todo"),
-      t("chat-chatview.export"), t("chat-chatview.session_info"), t("chat-chatview.copy_session_id"),
+      t("chat-chatview.share"), t("chat-chatview.export"), t("chat-chatview.files"), "Git", t("chat-chatview.link_todo"),
+      t("chat-chatview.mute"), t("chat-chatview.session_info"), t("chat-chatview.copy_session_id"),
       t("chat-chatview.copy_folder"), t("chat-chatview.copy_resume_command"), t("chat-chatview.delete_chat"),
     ]);
     expect(new Set(labels()).size).toBe(labels().length);
@@ -155,6 +164,41 @@ describe("the single-Agent header menu", () => {
 });
 
 describe("conversation tasks in the header", () => {
+  it.each([
+    { phone: true, visibility: "pinned", toolbar: true, overflow: false },
+    { phone: false, visibility: "more", toolbar: false, overflow: true },
+    { phone: true, visibility: "hidden", toolbar: false, overflow: false },
+    { phone: false, visibility: "hidden", toolbar: false, overflow: false },
+  ] as const)("draws a configured $visibility action once (phone: $phone)", async ({ phone, visibility, toolbar, overflow }) => {
+    const id = uIPlacementID("core/conversation.tasks");
+    const region_id = uIPlacementRegionID("core/conversation.header");
+    const baseline = [
+      { scope: uIPlacementScope("global"), region_id, entries: [{ id, binding: { hosts: ["web"] }, visibility: "pinned" as const }] },
+      { scope: uIPlacementScope("compact"), region_id, entries: [{ id, visibility: "more" as const }] },
+    ];
+    managed.value = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test-hub", manager_id: uIPlacementManagerID("shared-owner") },
+        revision: uIPlacementRevision("test-revision"),
+        baseline,
+        overrides: [{ scope: uIPlacementScope(phone ? "web:compact" : "web:regular"), region_id, entries: [{ id, visibility }] }],
+      },
+      recommendation: { digest: "test-recommendation", baseline },
+    };
+    media.phone = phone;
+    upsertSession({ ...agent, manager: TASK_MANAGER });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    expect(Boolean(tasksButton())).toBe(toolbar);
+    await openHeaderMenu();
+    openAgentMore();
+    expect(Boolean(tasksRow())).toBe(overflow);
+    if (overflow) {
+      act(() => tasksRow()!.click());
+      expect(getPanel()).toEqual({ kind: "conversation-tasks", manager: TASK_MANAGER, mid: "mac", sid: "s1" });
+    }
+  });
+
   it("on a phone, the button gives way and ⋯ opens the panel", async () => {
     media.phone = true;
     upsertSession({ ...agent, manager: TASK_MANAGER });
@@ -246,6 +290,75 @@ describe("conversation tasks in the header", () => {
     expect(labels.some((l) => l === "Git")).toBe(true);
     expect(labels).toContain(REVIEW);
     expect(labels.some((l) => l.includes(TASKS))).toBe(true);
+  });
+
+  it("renders icon-label for header tasks, files, and desktop terminal toggle while keeping overflow rows native", async () => {
+    const region_id = uIPlacementRegionID("core/conversation.header");
+    const tasksId = uIPlacementID("core/conversation.tasks");
+    const filesId = uIPlacementID("core/conversation.files");
+    const termId = uIPlacementID("core/conversation.terminal");
+    const baseline = [
+      {
+        scope: uIPlacementScope("global"),
+        region_id,
+        entries: [
+          { id: tasksId, binding: { hosts: ["web"] }, visibility: "pinned" as const },
+          { id: filesId, binding: { hosts: ["web"] }, visibility: "pinned" as const },
+          { id: termId, binding: { hosts: ["web"] }, visibility: "more" as const },
+        ],
+      },
+    ];
+    managed.value = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test-hub", manager_id: uIPlacementManagerID("shared-owner") },
+        revision: uIPlacementRevision("rev-header-variants"),
+        baseline,
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id,
+            entries: [
+              { id: tasksId, visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+              { id: filesId, visibility: "more", variant: uIPlacementEntryVariantID("icon-label") },
+              { id: termId, visibility: "more", variant: uIPlacementEntryVariantID("icon-label") },
+            ],
+          },
+        ],
+      },
+      recommendation: { digest: "digest-header-variants", baseline },
+    };
+    media.phone = false;
+    media.headerWidth = 960;
+    const onView = vi.fn();
+    act(() =>
+      root.render(
+        <Header
+          session={{ ...agent, manager: TASK_MANAGER }}
+          title={agent.title}
+          machineName="Test"
+          siblings={[]}
+          onInterrupt={() => {}}
+          view="chat"
+          onView={onView}
+          placement={{ id: "core/conversation.tasks", checked: false, onSelect: () => {} }}
+        />,
+      ),
+    );
+    await flush();
+
+    // Pinned tasks and desktop standalone terminal toggle both render icon-label.
+    const tasksBtn = tasksButton()!;
+    expect(tasksBtn.dataset.uiVariant).toBe("icon-label");
+    expect(tasksBtn.querySelector("[data-header-action-label]")?.textContent).toBe(TASKS);
+    const termBtn = header().querySelector<HTMLButtonElement>('[data-ui-placement="core/conversation.terminal"][data-ui-variant="icon-label"]')!;
+    expect(termBtn).not.toBeNull();
+    expect(termBtn.querySelector("[data-header-action-label]")?.textContent).toBe(t("lib-terminals.terminal"));
+
+    // Files configured as `more` with `icon-label` stays out of toolbar and renders natively in More menu.
+    expect(header().querySelector('[data-ui-placement="core/conversation.files"]')).toBeNull();
+    await openHeaderMenu();
+    openAgentMore();
+    expect(menuRows().some((r) => r.textContent === t("chat-chatview.files"))).toBe(true);
   });
 });
 

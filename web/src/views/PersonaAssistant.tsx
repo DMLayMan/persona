@@ -28,8 +28,7 @@ import { Icon } from "../ui/icons";
 import { warmMarkdown } from "../ui/MarkdownOnDemand";
 import { whenIdle } from "../ui/stream/idle";
 import { ChatView, Header } from "./chat/ChatView";
-import { MainRotationNotice } from "./assistant/MainRotationNotice";
-import { MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
+import { MainRotationSlot, MainRuntimeSlot } from "./assistant/MainRuntimeSlot";
 import { UserBubble } from "./chat/SegmentView";
 import { Composer, type Outgoing } from "./chat/Composer";
 import { collaborationRolesEnabled } from "./chat/chat-context";
@@ -297,7 +296,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const manager = useShownManager();
   const selectedLauncher = usePickedLauncher(NEW_CONVERSATION);
   const collaborationRoles = collaborationRolesEnabled(assistant, manager);
-  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, repositories: manager, roles: collaborationRoles ? manager || true : undefined,
+  const mention = useMemo<MentionSource>(() => ({ self: "persona-new", files: () => [], workspaces: true, directions: manager || true, repositories: manager, roles: collaborationRoles ? manager || true : undefined,
     skills: { manager, launcher: selectedLauncher, environment: assistant?.launcher ?? "" },
   }), [manager, selectedLauncher, assistant?.launcher, collaborationRoles]);
   const persona = usePersona();
@@ -451,7 +450,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           actions={main ? <StartSessionButton compact /> : undefined}
         />
       ) : (
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4" data-chat-header>
         {/* a phone's assistant page: "Assistant | Agents" between the same side slots as ChatView's and the Agents page's */}
         {main ? (
           <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<><StartSessionButton compact /><IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} /></>} />
@@ -466,14 +465,14 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
       </header>
       )}
       {main ? <MainRuntimeSlot starting={Boolean(main && sending)} /> : <NewChatStatus />}
-      {main && <MainRotationNotice manager={manager} />}
+      {main && <MainRotationSlot manager={manager} />}
       <div className={docked ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 pb-[10vh]"}>
         <div className={docked ? "contents" : "w-full max-w-[640px]"} style={docked ? undefined : { animation: `fade-up 450ms ${EASE} backwards` }}>
           {sending ? (
             // the conversation page's middle (ChatView): match ChatView's [data-chat-content] padding and gap so the
             // first bubble stays at the same vertical position when ChatView takes over
             <div className="relative min-h-0 flex-1 overflow-y-auto" data-start-pending>
-              <div className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8" style={main && cleared ? undefined : { animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
+              <div className="mx-auto flex w-full reading flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8" style={main && cleared ? undefined : { animation: `fade-up ${MOVE_MS}ms ${EASE} ${MOVE_MS / 2}ms both` }}>
                 {/* what the conversation page opens with, before and after its transcript comes (ChatView's `opening`) */}
                 <div className="text-center text-[11.5px] text-ink-3">{t("chat-chatview.chat_start")}</div>
                 <DayLine date={startOfDay(sending.at)} />
@@ -508,14 +507,14 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           )}
           {/* files go to the assistant's machine, as in its conversations (iOS StarterComposer) */}
           {!sending && (gate.step || failure || gate.readiness?.mode === "chat_only") && (
-            <div className={cx("mb-2.5 flex flex-col gap-2", docked && "mx-auto w-full max-w-[880px] px-4 sm:px-7")}>
+            <div className={cx("mb-2.5 flex flex-col gap-2", docked && "mx-auto w-full composing px-4 sm:px-7")}>
               {failure ? <FailureCard failure={failure} onClose={() => { setFailure(null); setFailedOut(null); }} onHelp={gate.help} onConfirm={gate.confirm} onRetry={retryFailedStart} retrying={retryingFailure} /> : <ReadinessCard gate={gate} />}
               <ChatOnlyNote gate={gate} />
             </div>
           )}
           {gate.dialog}
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
-          <div ref={box} className={docked ? "mx-auto flex w-full max-w-[880px] flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
+          <div ref={box} className={docked ? "mx-auto flex w-full composing flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
             <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending)} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
           </div>
           {!docked && (

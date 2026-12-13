@@ -14,6 +14,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestTraexAssistantFeatureFlags(t *testing.T) {
+	n := codexTestNode(t)
+	args, _ := n.traexAssistantArgs("proc-test")
+	checkAssistantCodexFeatures(t, args, map[string]string{
+		"memories": "--disable", "apps": "--disable", "tool_call_mcp_elicitation": "--enable",
+		"request_permissions_tool": "--disable", "skill_mcp_dependency_install": "--disable",
+		"hooks": "--disable", "plugins": "--disable",
+	})
+}
+
 func TestTraexAssistantCommandUsesShellFlag(t *testing.T) {
 	const shell = "/bin/zsh" // On macOS a login shell loads PATH from .zprofile.
 	n := codexTestNode(t)
@@ -92,10 +102,13 @@ func TestTraexAssistantStartAndResumeWire(t *testing.T) {
 						}
 					}
 				}
-				args, _ := n.traexAssistantArgs("proc-fixture", "xhigh")
+				args, _ := n.traexAssistantArgs("proc-fixture")
 				command := n.traexAssistantCommand("/bin/bash", traexAgent, args)
 				joined := strings.Join(command.Args, " ")
-				for _, want := range []string{"traex app-server --stdio", "PERSONA_ASSISTANT", "PERSONA_HOME", "proc-fixture", `model_reasoning_effort="xhigh"`} {
+				if strings.Contains(joined, "model_reasoning_effort=") {
+					t.Error("turn effort leaked into app-server startup arguments")
+				}
+				for _, want := range []string{"traex app-server --stdio", "PERSONA_ASSISTANT", "PERSONA_HOME", "proc-fixture"} {
 					if !strings.Contains(joined, want) {
 						t.Errorf("start args missing %q", want)
 					}
@@ -202,7 +215,10 @@ func TestTraexAssistantResumeKeepsOriginalHarness(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.setPath(testThread, path)
-		got, switched := n.assistantResumeLauncher(t.Context(), testThread, tc.requested, sessionState{})
+		got, switched, err := n.assistantResumeLauncher(t.Context(), testThread, tc.requested, sessionState{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !switched || got != tc.want {
 			t.Fatalf("resume from %s: %q, changed=%v; want %s", tc.originator, got, switched, tc.want)
 		}

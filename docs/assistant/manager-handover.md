@@ -49,7 +49,7 @@ This was checked against `main` at `e2d04c1791`.
   check at line 946). No production path sets it false. While it waits, the manager reports `pending_restart: true`
   through `manager.status`.
 - **The development path waits with no limit too.** `prepareDevelopmentManager`
-  (`server/internal/assistant/development_update.go`) polls every 10 s until `canStop()` holds. It discards the busy
+  (`server/internal/assistant/devupdate/follow.go`) polls every 10 s until `canStop()` holds. It discards the busy
   reason (`ok, _ := idle(check)`).
 - **What counts as busy.** `managerIdle` (`server/internal/assistant/idle.go`) returns the *first* reason it finds:
   - requests being answered for the hub or for computers, and hub events not handled yet;
@@ -785,6 +785,7 @@ A client shows an unknown code as "other" and never derives meaning from its tex
 | `node_request` | manager | answering Agent tool calls | drained |
 | `hub_event_backlog` | manager | hub events not handled yet | drained |
 | `extension_request` | manager | a relayed extension HTTP request or in-flight extension RPC | drained |
+| `extension_busy` | manager | an extension reports sessions through `host.busy` (`docs/extensions/extensions.md`, "Process extension protocol (extension protocol 1)"; a report expires after 30 min) | none where the extension's process is inherited ([§6.4](#64-class-d-streams-and-child-processes) D1); otherwise **defers**, like `voice_call` |
 | `extension_live_view` | manager | a live view is open | none |
 | `voice_call` | manager | a voice call, meeting audio or dictation stream is open | **defers**, up to 2 h, then cuts |
 | `task_starting` | manager | an Agent is being started | drained |

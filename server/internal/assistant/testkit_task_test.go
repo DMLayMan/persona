@@ -274,7 +274,11 @@ func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
 }
 
 func dispatchCall(s *Service, machine, session, name, args string) proto.ToolResult {
-	return s.mcpCall(context.Background(), machine, session, name, json.RawMessage(args), false)
+	ctx := context.Background()
+	if name == "dispatch_start" {
+		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(session, name, json.RawMessage(args), "bypass"))
+	}
+	return s.mcpCall(ctx, machine, session, name, json.RawMessage(args), false)
 }
 
 func setStatus(f *fakeHub, machine, id, status string) {
@@ -306,6 +310,7 @@ func discoveredTestService(t *testing.T) (*Service, *fakeHub) {
 	boxALaunchers := []proto.Launcher{
 		{Name: "claude", Source: "builtin", Agent: "claude"},
 		{Name: "codex", Source: "zshrc", Agent: "codex"},
+		{Name: "cursor", Source: "zshrc", Agent: "cursor", DisplayName: "Cursor"},
 		{Name: "agy", Source: "agy", Agent: "agy", BuiltinCompanion: true, Assistant: true},
 		{Name: "dsh", Source: "dsh", Agent: "dsh"},
 		{Name: "provider-a", Source: "dsh", Agent: "dsh"},

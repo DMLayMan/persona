@@ -437,6 +437,8 @@ func (f *fakeHealthLayer) WorkoutReport(_ context.Context, id, _ string) (assist
 	return f.report, f.reportOK, f.reportErr
 }
 
+func (f *fakeHealthLayer) StrengthAtlasChanged(context.Context) {}
+
 func (f *fakeHealthLayer) Routes(func(string, http.HandlerFunc)) {}
 
 func (f *fakeHealthLayer) Tool(context.Context, healthhost.ToolCall) (string, error) { return "", nil }
@@ -1319,4 +1321,24 @@ func retried(h *Service) bool {
 	sc.Mu.Lock()
 	defer sc.Mu.Unlock()
 	return slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Retried })
+}
+
+func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfig string) *Service {
+	t.Helper()
+	if assistantConfig != "" {
+		file := filepath.Join(t.TempDir(), ManagerFile)
+		raw := `{"assistant":` + assistantConfig + `}`
+		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := readOwnConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.hello = c.Over(f.hello)
+		f.mu.Unlock()
+	}
+	st := &memStore{}
+	return withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
 }

@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -60,7 +59,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	if err != nil {
 		return nil, errors.New("model.run: bad params") // the decoder's error is not repeated: it may quote them
 	}
-	if p.Launcher != "claude" && !shellcmd.NameRe.MatchString(p.Launcher) {
+	if p.Launcher != "claude" && !validNodeLauncherName(p.Launcher) {
 		return nil, fmt.Errorf("model.run: invalid launcher %q", p.Launcher)
 	}
 	if err := n.runnableLauncher(ctx, p.Launcher, p.Configured); err != nil {
@@ -760,6 +759,12 @@ func (n *Node) prepareAgyIsolatedHomeFrom(dir, realData, sourceHome string, copy
 	if err := os.MkdirAll(isoData, 0o700); err != nil {
 		return "", err
 	}
+	// Seed a fresh zero-byte last_check.timestamp inside the ephemeral data root (never symlinked to realData) so
+	// agy's auto-updater hits its 15-minute fast-path skip without spawning --bg-updater/--version even if a
+	// launcher wrapper strips AGY_CLI_DISABLE_AUTO_UPDATE.
+	if err := os.WriteFile(filepath.Join(isoData, "last_check.timestamp"), nil, 0o600); err != nil {
+		return "", err
+	}
 	if realData != "" {
 		for _, entry := range []string{"antigravity-oauth-token", "installation_id", "bin", "builtin"} {
 			src := filepath.Join(realData, entry)
@@ -839,7 +844,12 @@ func copyIsolatedFile(src, dst string, mode fs.FileMode) error {
 // modelRunAgy answers an Antigravity model.run request, reusing the Node's on-demand warm `agy acp` worker when all
 // zero-side-effect guardrails hold and transparently falling back to modelRunAgyCold otherwise.
 func (n *Node) modelRunAgy(ctx context.Context, p proto.ModelRunParams, builtinAgyBacked bool, timedOut error) (proto.ModelRunAnswer, error) {
-	if n.launcherRemoteAgent(p.Launcher) {
+	if id, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix); profile {
+		var done func()
+		ctx, done = n.trackAgyProfileCall(ctx, id)
+		defer done()
+	}
+	if !strings.HasPrefix(p.Launcher, agyProfilePrefix) && n.launcherRemoteAgent(p.Launcher) {
 		// Its agy runs on remote agents, in a terminal pane only; a one-shot request has no pane, and `agy -p` and
 		// `agy acp` refuse --remote-agent (proto.Launcher.RemoteAgent).
 		return proto.ModelRunAnswer{}, refusal("agy_remote_agent_pane_only",
@@ -896,10 +906,17 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 	}
 	defer os.RemoveAll(dir)
 
-	// A managed launcher with a Gemini key runs `personad launch`, whose own provider --settings this file replaces.
-	_, managedEnv, provider, managed := n.agyManagedChannel(ctx, p.Launcher)
 	realDataRoot, sourceHome := n.agyDataRoot(), n.home
-	if managed {
+	provider := ""
+	profileID, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix)
+	if profile {
+		env, err := enabledAgyProfileEnv(n.home, profileID)
+		if err != nil {
+			return proto.ModelRunAnswer{}, err
+		}
+		realDataRoot, sourceHome = env["ANTIGRAVITY_CLI_CONFIG_DIR"], ""
+	} else if _, managedEnv, selected, managed := n.agyManagedChannel(ctx, p.Launcher); managed {
+		provider = selected
 		realDataRoot, sourceHome = n.agyDataRootForEnv(managedEnv)
 	}
 	var agyCatalog []proto.AgentModel
@@ -920,6 +937,9 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 	}
 	// Pass the user prompt via NDJSON on stdin (`--input-format stream-json`) so prompt text never appears on argv or
 	// in process listings (`ps`), avoids ARG_MAX limits on large payloads, and guarantees a single turn (1 line + EOF).
+	if profile {
+		return n.modelRunAgyProfileCold(ctx, p, profileID, dir, settingsPath, isoHome, timedOut)
+	}
 	inPath, err := writeTempFile(dir, "input.ndjson", string(agyModelRunInput(p.Prompt)))
 	if err != nil {
 		return proto.ModelRunAnswer{}, err
@@ -952,11 +972,13 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 		}
 		// Override HOME only on the agy invocation (after loginShell sources ~/.zshrc) so shell aliases/PATH still resolve
 		// while agy itself reads zero global hooks/MCP from ~/.gemini/config and persists nothing into the real ~/.gemini/antigravity-cli.
-		script := "cd " + scriptPath(dir) + " && "
+		// Always disable agy's background auto-updater (matching modelRunAgyWarm) so ephemeral cold runs never spawn
+		// extra `agy --bg-updater` and `agy --version` child processes.
+		script := "cd " + scriptPath(dir) + " && export AGY_CLI_DISABLE_AUTO_UPDATE=true"
 		if a := agyFileSignInAssignment(filepath.Join(isoHome, ".gemini", "antigravity-cli")); a != "" {
-			script += "export " + a + " && "
+			script += " " + a
 		}
-		script += "HOME=" + scriptPath(isoHome) + " " + launcherCmd + " " + strings.Join(args, " ") + " < " + scriptPath(inPath)
+		script += " && HOME=" + scriptPath(isoHome) + " " + launcherCmd + " " + strings.Join(args, " ") + " < " + scriptPath(inPath)
 		runCtx, cancelRun := context.WithCancelCause(ctx)
 		defer cancelRun(nil)
 
@@ -967,9 +989,9 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 				return proto.ModelRunAnswer{}, false, openErr
 			}
 			defer input.Close()
-			cmd = loginShell(runCtx, powerShellAgyFileSignIn(filepath.Join(isoHome, ".gemini", "antigravity-cli"), launcherCmd+" "+strings.Join(args, " ")))
+			cmd = loginShell(runCtx, powerShellAgyFileSignIn(filepath.Join(isoHome, ".gemini", "antigravity-cli"), localEnvironment("AGY_CLI_DISABLE_AUTO_UPDATE", "true", launcherCmd+" "+strings.Join(args, " "))))
 			cmd.Dir, cmd.Stdin = dir, input
-			cmd.Env = withAgyFileSignIn(append(withoutEnv(cmd.Environ(), []string{"HOME", "USERPROFILE"}), "HOME="+isoHome, "USERPROFILE="+isoHome), filepath.Join(isoHome, ".gemini", "antigravity-cli"))
+			cmd.Env = withAgyFileSignIn(append(withoutEnv(cmd.Environ(), []string{"HOME", "USERPROFILE", "AGY_CLI_DISABLE_AUTO_UPDATE"}), "HOME="+isoHome, "USERPROFILE="+isoHome, "AGY_CLI_DISABLE_AUTO_UPDATE=true"), filepath.Join(isoHome, ".gemini", "antigravity-cli"))
 		}
 		killGroupOnCancel(cmd)
 		return runAgyModelCommandInDetailed(runCtx, cancelRun, cmd, p, isoHome, timedOut)
@@ -980,6 +1002,29 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 		ans, _, err = runCold(false)
 	}
 	return ans, err
+}
+
+func (n *Node) modelRunAgyProfileCold(ctx context.Context, p proto.ModelRunParams, id, dir, settingsPath, isoHome string, timedOut error) (proto.ModelRunAnswer, error) {
+	bin := n.builtinAgyExecutable()
+	if bin == "" {
+		return proto.ModelRunAnswer{}, errors.New("model.run: Antigravity CLI executable not found")
+	}
+	run := func() (proto.ModelRunAnswer, bool, error) {
+		runCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		cmd := exec.CommandContext(runCtx, bin, agyModelRunArgs(p, settingsPath)...)
+		cmd.Dir = dir
+		cmd.Stdin = bytes.NewReader(agyModelRunInput(p.Prompt))
+		cmd.Env = agyProfileRunEnv(cmd.Environ(), isoHome, id)
+		killGroupOnCancel(cmd)
+		return runAgyModelCommandInDetailed(runCtx, cancel, cmd, p, isoHome, timedOut)
+	}
+	answer, unsupported, err := run()
+	if err != nil && unsupported && p.EffortOptional && p.Effort != "" && !proto.IsOrchestratorModelID(p.Model) && ctx.Err() == nil {
+		p.Effort = ""
+		answer, _, err = run()
+	}
+	return answer, err
 }
 
 var errAgyInteractiveAuth = errors.New("agy requested interactive authentication")

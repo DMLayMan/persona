@@ -464,6 +464,10 @@ data class SessionCapabilities(
     @SerialName("permission_modes") val permissionModes: List<String>? = null,
     /** Reply to asynchronous questions without granting general approval support. */
     @SerialName("answer_questions") val answerQuestions: Boolean = false,
+    /** Queue items can be edited, deleted or reordered through `POST …/queue`; null from an older node. */
+    @SerialName("queue_edit") val queueEdit: Boolean? = null,
+    /** Queued messages can be sent immediately through `POST …/queue/send-now`; null from an older node. */
+    @SerialName("queue_send_now") val queueSendNow: Boolean? = null,
 )
 
 /**
@@ -474,6 +478,11 @@ data class SessionCapabilities(
 @Serializable(with = WorkStateSerializer::class)
 data class WorkState(
     val phase: String = "",
+    /** Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions. */
+    val running: Int? = null,
+    @SerialName("needs_you") val needsYou: Int? = null,
+    val failed: Int? = null,
+    @SerialName("done_recent") val doneRecent: Int? = null,
     @SerialName("just_finished") val justFinished: Boolean = false,
     val on: String? = null,
     val line: String? = null,
@@ -1303,6 +1312,8 @@ data class ModelPick(
     val effort: String? = null,
     val runtime: String? = null,
     val channel: String? = null,
+    /** Pinned (feature `assistant_model_pick_pin`): Switch all models never makes the conversation follow the defaults. */
+    val pinned: Boolean = false,
 ) {
     override fun toString(): String = buildString {
         append("ModelPick(launcher=").append(launcher)
@@ -1312,6 +1323,7 @@ data class ModelPick(
             append(", runtime=").append(runtime)
             append(", channel=").append(channel)
         }
+        if (pinned) append(", pinned=true")
         append(')')
     }
 }

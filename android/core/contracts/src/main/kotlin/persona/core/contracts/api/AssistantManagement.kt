@@ -29,11 +29,6 @@ interface AssistantManagement {
     suspend fun modelRoles(): ModelRolesView = throw ModelRolesUnavailable()
     suspend fun saveModelRole(id: String, input: ModelRoleSaveInput): ModelRoleSave = throw ModelRolesUnavailable()
     suspend fun deleteModelRole(id: String, revision: Long): ModelRoleSave = throw ModelRolesUnavailable()
-    /** `GET /api/v1/assistant/settings/model-led-bundle`: recommended companion settings & bound dirs; null on 404. */
-    suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = null
-    /** `POST /api/v1/assistant/settings/model-led-bundle`: switches to model_led and applies selected companion settings/trust dirs. */
-    suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
-        throw UnsupportedOperationException("Model-led enablement bundle unavailable")
     /** The launchers a machine offers (GET /api/v1/machines/{id}/launchers). */
     suspend fun launchers(machineId: String): List<AgentLauncher> = throw UnsupportedOperationException("Assistant settings unavailable")
     /** Only launchers the hub accepts for a Persona conversation; New Agent keeps using [launchers]. */
@@ -58,6 +53,13 @@ interface AssistantManagement {
      */
     suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick): persona.core.contracts.ModelPick =
         throw UnsupportedOperationException("Model pick unavailable")
+    /**
+     * Pins or unpins the conversation's pick (`PUT …/conversations/{id}/model {"pinned"}`, feature
+     * `assistant_model_pick_pin`): Switch all models then never makes it follow the defaults. Answers the pick with its
+     * pin; a conversation without a pick is refused (400).
+     */
+    suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean): persona.core.contracts.ModelPick =
+        throw UnsupportedOperationException("Model pick pin unavailable")
     /** The conversation follows the default again (`DELETE …/conversations/{id}/model`): Follow default, Undo pick. */
     suspend fun clearModelPick(session: SessionKey): Unit = throw UnsupportedOperationException("Model pick unavailable")
     /** `GET /api/v1/assistant/conversations/{id}/model/last-good`: last turn that ended without an error; null when none or 404. */

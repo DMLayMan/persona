@@ -10,15 +10,18 @@ import {
   writeSettingsScrollMode,
 } from "../../lib/settings/scroll-mode";
 import { ExtensionThemePicker } from "../../ui/ExtensionThemePicker";
+import { Button } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { setTheme, useTheme, type Theme } from "../theme";
 import {
   AgentIconStyleRows,
+  ChatWidthRows,
   ConversationTopicsBarRow,
   FontRows,
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
+  SidebarConversationTreeRow,
   SidebarIconsRow,
   SidebarUsageRow,
   SurfaceStyleRow,
@@ -36,7 +39,7 @@ import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
 import { AppearanceCustomizationSection } from "./AppearanceCustomization";
 
-export function AppearancePage() {
+export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayout?: () => void } = {}) {
   const theme = useTheme();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const themes: { k: Theme; label: string; icon: IconName }[] = [
@@ -72,8 +75,23 @@ export function AppearancePage() {
 
       <Group title={t("ui-look.typography")} anchor="typography">
         <TextSizeRow />
+        <ChatWidthRows />
         <FontRows />
       </Group>
+
+      {onOpenInterfaceLayout && (
+        <Group title={t("settings-v2.appearance_layout_card_title")} anchor="interface-layout-entry">
+          <Row
+            label={t("settings-v2.appearance_layout_card_row")}
+            hint={t("settings-v2.appearance_layout_card_hint")}
+            wrapHint
+          >
+            <Button size="sm" tone="secondary" onClick={onOpenInterfaceLayout}>
+              {t("settings-v2.appearance_layout_card_action")}
+            </Button>
+          </Row>
+        </Group>
+      )}
 
       <SidebarPagesGroup />
       <SidebarNavVisibilityGroup />
@@ -82,6 +100,7 @@ export function AppearancePage() {
         <AgentIconStyleRows />
         <SidebarIconsRow />
         <RecentChatsRow />
+        <SidebarConversationTreeRow />
         <SidebarUsageRow />
         <UsageSettingsRow />
         <PhoneNavRow />

@@ -304,9 +304,6 @@ func (h *Manager) extensionSettingsText(id string) (string, error) {
 	fmt.Fprintf(&b, "Settings of %s (%s); set changes only the fields given, null puts one back to its default:\n", extensionDisplayName(p), p.Record.ID)
 	saved := savedSettings(h.extensions.reg.SavedConfig(p))
 	for _, f := range assistantExtensionFields(p.Schema.Fields) {
-		if isVolc(h.modules(), p) && f.Name == volcMeetingsField {
-			continue // the owner's choice of meeting transcription, never set here
-		}
 		if f.Type == "object" {
 			fmt.Fprintf(&b, "- %s%s: a group of these fields (set takes {\"%s\": {<field>: <value>}})\n", f.Name, quotedTitle(f), f.Name)
 			if f.Description != "" {
@@ -480,12 +477,9 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	if p == nil {
 		return nil, fmt.Errorf("no extension %s", id)
 	}
-	if _, ok := patch[volcMeetingsField]; ok && id == volcID(h.modules()) {
-		return nil, errors.New(volcMeetingsField + " is the owner's choice of meeting transcription: only Settings › Extensions or Recording settings on a device change it")
-	}
 	for _, f := range iphoneOwnFields {
 		if _, ok := patch[f]; ok && id == iphoneExtensionID {
-			return nil, errors.New(f + " is set by each iPhone's own consent: only that iPhone's Persona app changes it (Settings › Connectors › This iPhone)")
+			return nil, errors.New(f + " is set by each iPhone's own consent: only that iPhone's Persona app changes it (Settings › Devices & Persona Server › This iPhone)")
 		}
 	}
 	if p.ReadOnly() {

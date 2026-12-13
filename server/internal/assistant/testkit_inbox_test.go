@@ -221,9 +221,6 @@ func (in *fakeInbox) hubModels() HubModels {
 	}
 	out.TriageAI, out.JudgeAI = over(purposeTriage), over(purposeJudge)
 	out.KBAI = over(purposeDraft, models.PurposeTranslate)
-	if out.KBAI == nil {
-		out.KBAI = out.TriageAI
-	}
 	return out
 }
 
@@ -860,6 +857,41 @@ func (s *inboxMemStore) saved(id string) bool {
 	return s.ids[id] > 0
 }
 
+// inboxOver is inboxMemStore with some methods replaced, as fleetOver is fleetMem: a func field set runs instead of
+// the method of its name, a nil one runs inboxMemStore's own.
+type inboxOver struct {
+	*inboxMemStore
+	putInboxItem      func(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
+	inboxItems        func(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	deleteInboxSource func(ctx context.Context, source string, ids []string) ([]string, error)
+	putSetting        func(ctx context.Context, key string, v any) error
+}
+
+func (o *inboxOver) PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {
+	if o.putInboxItem != nil {
+		return o.putInboxItem(ctx, id, data, updatedAt, doneAt)
+	}
+	return o.inboxMemStore.PutInboxItem(ctx, id, data, updatedAt, doneAt)
+}
+func (o *inboxOver) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
+	if o.inboxItems != nil {
+		return o.inboxItems(ctx, doneSince, each)
+	}
+	return o.inboxMemStore.InboxItems(ctx, doneSince, each)
+}
+func (o *inboxOver) DeleteInboxSource(ctx context.Context, source string, ids []string) ([]string, error) {
+	if o.deleteInboxSource != nil {
+		return o.deleteInboxSource(ctx, source, ids)
+	}
+	return o.inboxMemStore.DeleteInboxSource(ctx, source, ids)
+}
+func (o *inboxOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.inboxMemStore.PutSetting(ctx, key, v)
+}
+
 // inboxHub is an assistant whose inbox runs on a fakeInbox, under the names the hub's inbox tests used: h.inbox is
 // the inbox's state, h.collectInbox a round of the sources. Its knowledge base is its own (newInboxHubKB).
 type inboxHub struct {
@@ -905,7 +937,8 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 		t.Cleanup(s.knowledge.End)
 	}
 	in.svc = s
-	// This fixture's synthetic translation model is exposed through legacy.kb, independently of screening.
+	// Keep the synthetic screening connection separate so tests can script drafting and translation through legacy.kb.
+	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
 	h.Service.inbox.init()
@@ -1647,6 +1680,16 @@ func forwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Servic
 	return s, f, forwardInbox(t, s, f, vis), repoStore
 }
 
+func artifactInboxItem(s *Service, id, url string) *InboxItem {
+	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
+		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
+		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
+	s.inbox.mu.Lock()
+	s.inbox.items[id] = it
+	s.inbox.mu.Unlock()
+	return it
+}
+
 // forwardInbox attaches a ready fake inbox (visibility vis) to s and turns the to-do forward switch on.
 func forwardInbox(t *testing.T, s *Service, f *fakeHub, vis *assistantwire.InboxVisibilityConfig) *fakeInbox {
 	t.Helper()
@@ -1698,14 +1741,14 @@ func goldenItems(t *testing.T) map[string]*InboxItem {
 	return map[string]*InboxItem{
 		"dm": {ID: "lark:f2:1", Kind: KindDM, Title: "张三", Context: "张三：1013 合了吗？", Summary: "张三问 1013 是否合入", UpdatedAt: at,
 			Lark: &InboxLark{FeedID: "f2"}, Agent: agent},
-		"mention": {ID: "lark:f1:1", Kind: KindMention, Title: "发布群", Context: "张三：@我 周五灰度能提前吗", UpdatedAt: at,
-			Lark: &InboxLark{FeedID: "f1", IsGroup: true}, Agent: agent},
+		"mention": {ID: "lark:f1:1", Kind: KindMention, Title: "发布群", Context: "张三（@了我）：@我 周五灰度能提前吗", UpdatedAt: at,
+			Lark: &InboxLark{FeedID: "f1", IsGroup: true, AtMe: true}, Agent: agent},
 		"group": {ID: "lark:f3:1", Kind: KindGroup, Title: "闲聊群", Context: "李四：午饭吃啥", UpdatedAt: at, Lark: &InboxLark{FeedID: "f3"}},
 		"bot":   {ID: "lark:f9:1", Kind: KindBot, Title: "告警机器人", Context: "告警：示例服务 5xx 升高", UpdatedAt: at, Lark: &InboxLark{FeedID: "f9"}},
 		"doc_rows": {ID: "doc:1", Kind: KindDoc, Title: "排期表", Context: "表格「排期表」第 3 行 @我：状态 进行中", UpdatedAt: at,
-			Doc: &InboxDoc{URL: "https://example.feishu.cn/sheets/AbC", Rows: []DocRow{{}}}, Agent: agent},
+			Doc: &InboxDoc{URL: "https://example.feishu.cn/sheets/AbC", Notice: "mention", Rows: []DocRow{{}}}, Agent: agent},
 		"doc_plain": {ID: "doc:2", Kind: KindDoc, Title: "设计文档", Context: "评论：这里要改吗", UpdatedAt: at,
-			Doc: &InboxDoc{URL: "https://example.feishu.cn/docx/AbC"}, Agent: agent},
+			Doc: &InboxDoc{URL: "https://example.feishu.cn/docx/AbC", Notice: "comment"}, Agent: agent},
 		"moment": {ID: "moment:1", Kind: KindMoment, Title: "我的帖子", Context: "王五评论：写得好", UpdatedAt: at,
 			Moment: &InboxMoment{PostID: "p1", Notice: "comment"}, Agent: agent},
 		"mail_direct": {ID: "mail:1", Kind: KindMail, Title: "季度汇报", Context: "来信：请周五前提交", UpdatedAt: at,
@@ -2718,4 +2761,28 @@ func keptFor(s *Service, to string) []relayMsg {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
 	return slices.Clone(s.relays.st.Later[to])
+}
+
+type fakeToneModel struct {
+	fn    func(ctx context.Context, req ai.Request) (ai.Reply, error)
+	calls atomic.Int32
+}
+
+func (f *fakeToneModel) Chat(ctx context.Context, req ai.Request) (ai.Reply, error) {
+	f.calls.Add(1)
+	return f.fn(ctx, req)
+}
+
+func postToneAdapt(t *testing.T, s *Service, body string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/outbound/adapt-tone", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
 }

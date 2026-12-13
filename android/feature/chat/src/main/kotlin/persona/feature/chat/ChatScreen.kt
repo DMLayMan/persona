@@ -297,6 +297,7 @@ private class ChatPageActions {
     }
     val onFreezeTimeline: () -> Unit = { current.freezeTimeline() }
     val onFollowTimeline: () -> Unit = { current.followTimeline() }
+    val onRevealWithheldTimeline: () -> Unit = { current.advanceTimeline() }
     val onFollowEnd: () -> Unit = { current.followEnd() }
     val onExpand: (Item) -> Unit = { item -> current.expand(item) }
     val onToggle: (String) -> Unit = { id -> current.toggle(id) }
@@ -434,6 +435,7 @@ private class ChatPageContext(
     val imageLimits: ImageLimits,
     val pageFolds: ChatPageFolds,
     val currentSnapshotItems: State<List<Item>>,
+    val currentViewItems: State<List<Item>>,
     val currentLive: State<Boolean>,
     val currentOpenWork: State<Set<String>>,
     val currentProjectedFrom: State<List<Item>?>,
@@ -517,6 +519,15 @@ private class ChatPageContext(
         ) {
             pageAwait.projectionVersion.intValue++
         }
+    }
+
+    fun advanceTimeline() {
+        if (!timeline.isFrozen()) return
+        val viewItems = currentViewItems.value
+        val live = if (viewItems === currentSnapshotItems.value) pageReader.currentItems() else viewItems
+        if (!timeline.advanceChanged(live)) return
+        pageAwait.timelineVersion.intValue++
+        pageAwait.projectionVersion.intValue++
     }
 
     fun followEnd() {
@@ -861,6 +872,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         inputs.onResumeInTerminal, snapshot.history,
     )
     val currentSnapshotItems = rememberUpdatedState(snapshot.items)
+    val currentViewItems = rememberUpdatedState(viewSnapshot.items)
     val currentLive = rememberUpdatedState(pageAwait.live)
     val currentOpenWork = rememberUpdatedState(pageHeaderFold.openWork)
     val currentProjectedFrom = rememberUpdatedState(flags.projectedFrom.value)
@@ -951,7 +963,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
         glass = glass, agentChat = agentChat, compactAgentPhone = compactAgentPhone, compactGlassAgent = compactGlassAgent, errorLine = errorLine,
         status = status, assistantFooterStatus = assistantFooterStatus, personaName = personaName,
         readyLine = readyLine, pageRecap = pageRecap, pageReader = pageReader, imageLimits = imageLimits,
-        pageFolds = pageFolds, currentSnapshotItems = currentSnapshotItems, currentLive = currentLive,
+        pageFolds = pageFolds, currentSnapshotItems = currentSnapshotItems, currentViewItems = currentViewItems, currentLive = currentLive,
         currentOpenWork = currentOpenWork, currentProjectedFrom = currentProjectedFrom, computer = computer,
         computerLine = computerLine, persistModelPick = persistModelPick, messageMenu = messageMenuState,
         forkRewind = forkRewind, pageSubagents = pageSubagents, messageActions = messageActions,
@@ -993,6 +1005,12 @@ private fun ChatPage(inputs: ChatPageInputs) {
             virtualReplies.prepareNavigation(lineKey, reply.id)
         } else reply?.let { virtualReplies.firstKey(lineKey, it.id) } ?: lineKey
     }
+    val hasWithheldState = remember(pageAwait.timeline, pageAwait.timelineVersion, viewSnapshot.items) {
+        derivedStateOf {
+            val _ = pageAwait.timelineVersion.intValue
+            pageAwait.timeline.hasWithheld(viewSnapshot.items)
+        }
+    }
     ChatPageListEffects(
         key, repository, chatList, pageHeaderFold.search, pageLines.lines, listKeys,
         ready = !viewSnapshot.loading && (viewSnapshot.items.isEmpty() || pageLines.lines.isNotEmpty() ||
@@ -1013,6 +1031,8 @@ private fun ChatPage(inputs: ChatPageInputs) {
             lifecycle != Lifecycle.State.RESUMED || !snapshot.verified,
         currentLinesByKey = pageReader.currentLinesByKey, reportedSeen = pageReader.reportedSeen, canonicalItemIds = viewSnapshot.canonicalItemIds,
         navigationKey = navigationKey,
+        hasWithheld = hasWithheldState,
+        onRevealWithheld = actions.onRevealWithheldTimeline,
     )
     ChatPageBodyHost(ctx)
 }
@@ -1081,6 +1101,7 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalChatJumpToCall provides jumpToCall,
         LocalToolNames provides pageLinks.toolNames,
         LocalReplyUsage provides ctx.replyUsage,
+        LocalMessageFooterPlacement provides rememberChatActionPlacement(MessageFooterAction.region),
         LocalLiveAnswerId provides ctx.liveAnswerId,
         LocalChatChildren provides ctx.childCards,
         LocalCanonicalItemIds provides ctx.viewSnapshot.canonicalItemIds,
@@ -1090,6 +1111,7 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         LocalBranchHistory provides rewindEdit.branchHistory,
         LocalBranchView provides rewindEdit.branchView,
         LocalSubagentHarness provides ctx.session?.let { subagentHarness(it, ctx.res) },
+        LocalCollaborationRoles provides rememberCollaborationRoles(chrome.assistantManagement, chrome.collaborationRolesEnabled),
     ) {
         val list = ctx.pageReader.list
         val isListScrolling = remember(list) { { list.isScrollInProgress } }
@@ -1404,6 +1426,22 @@ private fun ChatPageBottomBar(
             terminal = ctx.pageFolds.terminal,
             draftSaveError = inputs.statusBindings.draftSaveError,
             activityInHeader = ctx.activityInHeader,
+        )
+        ChatRunningSpeedRow(
+            key = ctx.key,
+            session = session,
+            renderStyle = renderStyle,
+            historyOnly = ctx.historyOnly,
+            readOnly = ctx.readOnly,
+            agentChat = ctx.agentChat,
+            machineOnline = ctx.pageRequests.machine?.online,
+            streaming = ctx.snapshot.streamingItemIds.isNotEmpty(),
+            connectionState = ctx.connection,
+            hubConnection = chrome.connection,
+            lastUserId = ctx.lastUserId,
+            items = ctx.viewSnapshot.items,
+            recordedTurnDurations = ctx.viewSnapshot.recordedTurnDurations,
+            turnDurationSeconds = ctx.viewSnapshot.turnDurationSeconds,
         )
         val interactionFeedback = ctx.pageRequests.interactionFeedback.value
         AnimatedVisibility(interactionFeedback != null, exit = fadeOut()) {

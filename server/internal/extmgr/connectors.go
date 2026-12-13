@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -23,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/mailwire"
-	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -150,6 +150,14 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		return *immediate
 	}
 	summary := prep.Summary()
+	workspace := connector.WorkspaceOperation(name) != ""
+	if workspace {
+		var change wire.WorkspaceApplyRequest
+		if json.Unmarshal(prep.Input(), &change) != nil {
+			return workspaceRefused()
+		}
+		summary = string(change.ObjectRef) + " · " + string(change.ApprovalSummary) + "\n\n" + summary
+	}
 	if privacyReview {
 		summary = i18n.T(h.userLang(), "assistant-outbound.privacy_review") + "\n\n" + summary
 	}
@@ -172,6 +180,8 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		yes := true
 		ix.AlwaysLabel = clubFollowAlwaysLabel
 		ix.AlwaysHonored = &yes
+	} else if !workspace {
+		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview)
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
 	moveSummary := ""
@@ -217,7 +227,23 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if moveCall != nil {
 				applyCtx = context.WithValue(applyCtx, mailMoveKey{}, moveCall)
 			}
-			res, applyErr := prep.Apply(applyCtx, ix.ID)
+			pick, picked := autoAllowPick(r, ix.AutoAllowOptions)
+			picked = picked && !privacyReview && !confirmEach
+			var (
+				res      proto.ToolResult
+				applyErr error
+				handled  bool
+			)
+			if picked {
+				if res, handled, applyErr = h.applyDelegatedPick(applyCtx, prep.ConnectorID(), name, prep.Input(), pick); handled {
+					prep.Discard() // the write ran with always_allow instead of the prepared arguments
+				}
+			}
+			if !handled {
+				res, applyErr = h.applyConnector(applyCtx, by, name, prep.Input(), ix.ExpiresAt, r, func(checked context.Context) (proto.ToolResult, error) {
+					return prep.Apply(checked, ix.ID)
+				})
+			}
 			if applyErr != nil {
 				applyMu.Lock()
 				applyResult = &res
@@ -226,6 +252,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 					return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, applyErr)
 				}
 				return "", applyErr
+			}
+			if picked {
+				h.grantAutoAllow(applyCtx, prep.ConnectorID(), name, prep.Input(), ix.ID, summary, pick)
 			}
 			if canFollow && r.Always && r.AnsweredBy == "" && !r.Remembered && !r.Late && !privacyReview {
 				if freshRule, ok := h.clubFollowCardRule(applyCtx, by, name, prep.Input()); ok {
@@ -305,6 +334,7 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 	h.sentRoutes(api)
 	h.sentRecallRoutes(api)
 	h.chatRuleRoutes(api)
+	h.autoAllowRoutes(api)
 	api.HandleFunc("GET /api/v1/connectors", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"connectors": h.listedConnectors(r.Context(), r.URL.Query().Get("all") == "1")})
 	})
@@ -773,7 +803,6 @@ func (h *Manager) startConnectors(ctx context.Context) {
 	h.migrateIMessage(ctx)  // manager.json's imessage.machine into Settings › Extensions › Messages, once (imessage_extension.go)
 	h.applyIMessage()       // Messages on the Mac picked there, else manager.json's
 	h.restoreConnectorSwitches(ctx)
-	h.restoreGitHubSource(ctx)
 	h.connectors.Start(db.Background(ctx), h.connectorChanged, h.logf) // GitHub's old muted repositories move when the manager connects
 }
 
@@ -786,26 +815,8 @@ func (h *Manager) registerConnectors() {
 	}
 	// GitHub on every hub that has its module (githubport): hub.json's github.auth.from_machine reads that computer's
 	// gh login; without it (or before it) the user signs in from the app with the device flow.
-	if newGitHub := githubport.Factory(h.modules()); newGitHub != nil {
-		gh := githubwire.Config{}
-		if h.cfg.GitHub != nil {
-			gh = *h.cfg.GitHub
-		}
-		if _, err := netproxy.Parse(gh.Proxy); err != nil {
-			h.logf("github: %v (every GitHub request fails until it is fixed)", err)
-		}
-		var ghc githubwire.Connector
-		if gh.Configured() {
-			name := gh.Auth.FromMachine
-			if m := h.localMachine(name); m != nil {
-				name = m.name()
-			}
-			ghc = newGitHub(gh, name, h.ghToken(gh.Auth.FromMachine))
-		} else {
-			ghc = newGitHub(gh, "", nil)
-		}
-		ghc.UseSecrets(h.secretsFor("github"))
-		if err := h.addConnector(ghc); err != nil {
+	if factory := githubport.Factory(h.modules()); factory != nil {
+		if err := h.addConnector(h.newGitHubConnector(context.Background(), factory)); err != nil {
 			h.logf("github connector: %v", err)
 		}
 	}

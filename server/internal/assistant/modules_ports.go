@@ -18,9 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
-	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -44,11 +44,7 @@ func (s *Service) modulePorts() modapi.Ports {
 		Feed:     briefFeedPort{s: s},
 		Delivery: briefDeliveryPort{s: s},
 		DayRecap: s.knowledge, Prompts: briefPromptPort{},
-		WeeklyReview:    weeklyReviewPort{s: s},
-		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
-		SecondOpinion:   secondopinionadapt.NewPort(secondOpinionHost{s: s}),
-		WebPublish:      webpublishadapt.NewPort(webPublishHost{viewsHost: viewsHost{s, s, s, s}}),
-		ReviewShares:    reviews.NewPort(s.appCall),
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}, ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
 	}
 }
 
@@ -332,22 +328,11 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 	return toBriefBoardRows(rows), total
 }
 
-// ---- SecondOpinionPort ----
+// ---- Scoped reviews ----
 
 type secondOpinionHost struct{ s *Service }
 
-func (h secondOpinionHost) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	if st := h.s.store(); st != nil {
-		return st.Setting(ctx, key, dst)
-	}
-	return false, nil
-}
-func (h secondOpinionHost) PutSetting(ctx context.Context, key string, value any) error {
-	if st := h.s.store(); st != nil {
-		return st.PutSetting(ctx, key, value)
-	}
-	return nil
-}
+func (h secondOpinionHost) ReviewSettings() secondopinionadapt.Settings { return h.s.store() }
 func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire.ModelBinding, ai.Config, string, error) {
 	b, err := h.s.models().ResolveModel(ctx, models.PurposeReviewPlan)
 	if err != nil || b.Provider == "" {
@@ -358,26 +343,22 @@ func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire
 }
 func (h secondOpinionHost) AIClient(cfg ai.Config) *ai.Client { return h.s.models().AiClient(cfg) }
 
-type secondOpinionFleet struct {
-	Devices
-	trust MachineTrust
+// The space-local review's host (spacereview): the setting, an isolated space's own conversation, the owner's turn.
+func (h secondOpinionHost) SpaceReviewOn(ctx context.Context) bool {
+	return settings.BoolOn(h.s.settings(ctx).SpaceLocalReview)
 }
-
-func (f secondOpinionFleet) PendingMachineIDs(ctx context.Context) ([]string, error) {
-	if f.trust != nil {
-		return f.trust.PendingMachineIDs(ctx)
-	}
-	if mt, ok := f.Devices.(MachineTrust); ok {
-		return mt.PendingMachineIDs(ctx)
-	}
-	return nil, isolatedreview.ErrUnavailable
+func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session string) bool {
+	space, ok := h.s.selfSpace(ctx, session)
+	_, guest, err := h.s.guestOf(ctx, machine, session)
+	p := h.s.trackPolicy(ctx, space)
+	return ok && space != "" && err == nil && !guest && h.s.sameMachine(machine, h.s.settings(ctx).MachineID) && p.NoKBWrite && p.ConfirmOutbound
+}
+func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
+	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)
 }
 
 func (h secondOpinionHost) Fleet() isolatedreview.Fleet {
-	if h.s.devs == nil {
-		return nil
-	}
-	return secondOpinionFleet{Devices: h.s.devs, trust: h.s.trustSrc}
+	return secondopinionadapt.ReviewFleet(h.s.devs, h.s.trustSrc)
 }
 func (h secondOpinionHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
 func (h secondOpinionHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
@@ -388,17 +369,22 @@ func (h secondOpinionHost) RecordWorkEvent(ctx context.Context, e db.WorkEvent) 
 		h.s.writeWorkEvent(ctx, st, e)
 	}
 }
-func (h secondOpinionHost) LoadPlan(ctx context.Context, id assistantwire.PlanID) (assistantwire.SecondOpinionPlanInput, bool, error) {
+func (h secondOpinionHost) LoadPlan(ctx context.Context, id assistantwire.PlanID, scope *secondopinionadapt.ReviewScope) (assistantwire.SecondOpinionPlanInput, bool, error) {
 	p, err := h.s.loadPlan(ctx, string(id))
-	if err != nil {
+	if err != nil || p == nil || scope != nil && (p.State != planOpen || !scope.Owns(p.Conversation)) {
 		return assistantwire.SecondOpinionPlanInput{}, false, nil
 	}
 	return h.s.secondOpinionPlanInput(p), true, nil
 }
-func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID) (assistantwire.SecondOpinionDecisionInput, bool, error) {
-	_ = h.s.ensureTodosLoaded(ctx)
+func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, scope *secondopinionadapt.ReviewScope) (assistantwire.SecondOpinionDecisionInput, bool, error) {
+	if err := h.s.ensureTodosLoaded(ctx); err != nil && scope != nil {
+		return assistantwire.SecondOpinionDecisionInput{}, false, err
+	}
 	t, ok := h.s.todoNow(string(id))
-	if !ok {
+	if !ok || scope != nil && (!taskOpen(t) || !scope.AllowsDecision(t.Origin, func(machine, session string) bool {
+		_, guest, err := h.s.guestOf(ctx, machine, session)
+		return err == nil && !guest && h.s.canonical(machine) != "" && h.s.todoHasDeliveryAgent(t, machine, session)
+	})) {
 		return assistantwire.SecondOpinionDecisionInput{}, false, nil
 	}
 	return h.s.secondOpinionDecisionInput(ctx, t), true, nil
@@ -480,8 +466,8 @@ func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assist
 	}
 	return in
 }
-func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action modapi.SecondOpinionAction) {
-	if port, ok := s.moduleKernel(ctx).SecondOpinion().(*secondopinionadapt.Port); ok && p != nil {
+func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action assistantwire.SecondOpinionAction) {
+	if port := s.sessionReviews.scoped; port != nil && p != nil {
 		port.RecordPlanOutcome(ctx, assistantwire.PlanID(p.ID), action, secondopinionadapt.PlanContentHash(s.secondOpinionPlanInput(p)))
 	}
 }
@@ -492,8 +478,8 @@ func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID stri
 	}
 	return "", ""
 }
-func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID string, action modapi.SecondOpinionAction, preHash string) {
-	if port, ok := s.moduleKernel(ctx).SecondOpinion().(*secondopinionadapt.Port); ok && todoID != "" {
+func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID string, action assistantwire.SecondOpinionAction, preHash string) {
+	if port := s.sessionReviews.scoped; port != nil && todoID != "" {
 		port.RecordDecisionOutcome(ctx, wireids.TodoID(todoID), action, preHash)
 	}
 }
@@ -614,8 +600,6 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 	}
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
 }
-
-// ---- WebPublishPort ----
 
 type webPublishHost struct{ viewsHost }
 

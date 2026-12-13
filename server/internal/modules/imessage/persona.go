@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,6 +29,7 @@ import (
 func (c *Remote) SetAI(on bool) {
 	c.ai.Store(on)
 	if !on {
+		c.revocations.Add(1)
 		c.inboxMu.Lock()
 		c.things, c.contexts = nil, map[string]string{}
 		c.inboxMu.Unlock()
@@ -36,6 +38,10 @@ func (c *Remote) SetAI(on bool) {
 
 // AI says whether the messages go to Persona.
 func (c *Remote) AI() bool { return c.ai.Load() }
+
+func (c *Remote) handedSince(generation uint64) bool {
+	return c.AI() && c.revocations.Load() == generation
+}
 
 // zone is the user's time zone (the hub sets Zone); never the machine's, which for a hub is UTC.
 func (c *Remote) zone() *time.Location {
@@ -57,9 +63,11 @@ func (c *Remote) Changes(ctx context.Context, cursor string, _ int) ([]connector
 		return nil, cursor, false, nil
 	}
 	var page ChangesPage
-	if err := c.read(ctx, "connector.changes", map[string]any{"id": ID, "cursor": cursor, "limit": changesPage,
-		"days": 30, "keep": KeepContacts}, &page); err != nil {
+	if err := c.readForPersona(ctx, imessagewire.MethodChanges, map[string]any{"cursor": cursor, "limit": changesPage, "days": 30}, &page); err != nil {
 		return nil, cursor, false, err
+	}
+	if !page.follows(cursor) {
+		return nil, cursor, false, errors.New("bad cursor")
 	}
 	out := make([]connectorwire.ChatBatch, 0, len(page.Batches))
 	for _, b := range page.Batches {
@@ -182,12 +190,13 @@ func (c *Remote) Watch(ctx context.Context, changed func(connectorwire.Scope)) e
 }
 
 func (c *Remote) look(ctx context.Context, changed func(connectorwire.Scope)) {
+	generation := c.revocations.Load()
 	things, newest, err := c.rows(ctx)
 	if err != nil {
 		return
 	}
 	c.inboxMu.Lock()
-	if !c.AI() {
+	if !c.handedSince(generation) {
 		c.inboxMu.Unlock()
 		return
 	}
@@ -209,8 +218,9 @@ func (c *Remote) look(ctx context.Context, changed func(connectorwire.Scope)) {
 // rows are the inbox's things of the newest conversations, those of the last week, and when the newest one moved:
 // what the watch keeps for Collect, and what inbox_things answers a things subscription, one computation (#6317).
 func (c *Remote) rows(ctx context.Context) ([]connectorwire.InboxThing, time.Time, error) {
+	generation := c.revocations.Load()
 	var page ChatsPage
-	if err := c.read(ctx, "connector.chats", map[string]any{"id": ID, "limit": watchChats, "keep": KeepContacts}, &page); err != nil {
+	if err := c.readForPersona(ctx, imessagewire.MethodChats, map[string]any{"limit": watchChats}, &page); err != nil {
 		return nil, time.Time{}, err
 	}
 	var newest time.Time
@@ -224,6 +234,9 @@ func (c *Remote) rows(ctx context.Context) ([]connectorwire.InboxThing, time.Tim
 		}
 		things = append(things, c.thing(ctx, chat))
 	}
+	if !c.handedSince(generation) {
+		return nil, time.Time{}, errNotHanded
+	}
 	return things, newest, nil
 }
 
@@ -231,13 +244,17 @@ func (c *Remote) rows(ctx context.Context) ([]connectorwire.InboxThing, time.Tim
 func (c *Remote) thing(ctx context.Context, chat Chat) connectorwire.InboxThing {
 	last := strconv.FormatInt(chat.Last.UnixNano(), 10)
 	t := connectorwire.InboxThing{Thread: chat.ID, Kind: "dm", Title: chat.Name, Sender: chat.Name, Preview: MaskCodes(chat.Preview),
-		At: chat.Last, Last: last, ReplyTo: "在「信息」里回复（Persona 不替你发）", Tier: connectorwire.TierAction,
+		At: chat.Last, Last: last, ReplyTo: "在「信息」里回复（Persona 不替你发）",
 		Tags: []connectorwire.Tag{{Key: connectorwire.TagChat, Value: chat.ID, Name: chat.Name}}}
 	if chat.Group {
 		t.Kind, t.Label, t.Tier = "group", "群聊", connectorwire.TierFYI
 		if s, _, ok := strings.Cut(t.Preview, "："); ok {
 			t.Sender = s
 		}
+	} else {
+		// The model sorts a direct chat first (a sender's number may be a notification, not a person); action is
+		// only the rule's fallback when the model fails or times out (ruleTier, inbox_connectors.go fillConnectorItem).
+		t.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
 	}
 	if !chat.Group && len(chat.Members) == 1 {
 		t.OpenURL = "sms:" + chat.Members[0].Handle
@@ -249,12 +266,19 @@ func (c *Remote) thing(ctx context.Context, chat Chat) connectorwire.InboxThing 
 		t.Read = true
 	default:
 		t.Context = c.context(ctx, chat.ID, last)
+		if t.Context == "" && !chat.Group {
+			// The Mac's history read failed (or is still catching up): there is no text for the model to sort by
+			// anyway, so apply the rule directly rather than leaving the item untriaged until the next message
+			// (triageInbox only asks the model, or falls back, for an item with non-empty Context).
+			t.Tier = connectorwire.TierAction
+		}
 	}
 	return t
 }
 
 // context is a conversation's last messages as text, read once for each newest message.
 func (c *Remote) context(ctx context.Context, chat, last string) string {
+	generation := c.revocations.Load()
 	if !c.AI() {
 		return ""
 	}
@@ -266,18 +290,19 @@ func (c *Remote) context(ctx context.Context, chat, last string) string {
 		return text
 	}
 	var page MessagesPage
-	if err := c.read(ctx, "connector.older", map[string]any{"id": ID, "chat": chat, "limit": contextLines, "keep": KeepContacts}, &page); err != nil {
+	if err := c.readForPersona(ctx, imessagewire.MethodOlder, map[string]any{"chat": chat, "limit": contextLines}, &page); err != nil {
 		return ""
 	}
 	text = c.transcript(page.Messages)
 	c.inboxMu.Lock()
-	if c.AI() {
-		if len(c.contexts) > 200 {
-			c.contexts = map[string]string{}
-		}
-		c.contexts[key] = text
+	defer c.inboxMu.Unlock()
+	if !c.handedSince(generation) {
+		return ""
 	}
-	c.inboxMu.Unlock()
+	if len(c.contexts) > 200 {
+		c.contexts = map[string]string{}
+	}
+	c.contexts[key] = text
 	return text
 }
 
@@ -428,8 +453,7 @@ func (c *Remote) answer(ctx context.Context, name string, args json.RawMessage) 
 	switch name {
 	case "imessage_chats":
 		var page ChatsPage
-		if err := c.read(ctx, "connector.chats", map[string]any{"id": ID, "limit": clamp(a.Limit, 30, 100), "before": a.Before,
-			"keep": KeepContacts}, &page); err != nil {
+		if err := c.readForPersona(ctx, imessagewire.MethodChats, map[string]any{"limit": clamp(a.Limit, 30, 100), "before": a.Before}, &page); err != nil {
 			return nil, errors.New(c.explain(err))
 		}
 		return page, nil
@@ -439,8 +463,7 @@ func (c *Remote) answer(ctx context.Context, name string, args json.RawMessage) 
 			return nil, errors.New("chat must be a conversation id from imessage_chats or imessage_search (imessage-<12 hex>)")
 		}
 		var page MessagesPage
-		if err := c.read(ctx, "connector.older", map[string]any{"id": ID, "chat": chat, "limit": clamp(a.Limit, 40, 200),
-			"before": a.Before, "keep": KeepContacts}, &page); err != nil {
+		if err := c.readForPersona(ctx, imessagewire.MethodOlder, map[string]any{"chat": chat, "limit": clamp(a.Limit, 40, 200), "before": a.Before}, &page); err != nil {
 			return nil, errors.New(c.explain(err))
 		}
 		return page, nil
@@ -451,8 +474,8 @@ func (c *Remote) answer(ctx context.Context, name string, args json.RawMessage) 
 		var res struct {
 			Hits []Hit `json:"hits"`
 		}
-		if err := c.read(ctx, "connector.search", map[string]any{"id": ID, "query": a.Query, "limit": clamp(a.Limit, 20, 50),
-			"days": clamp(a.Days, 365, 3650), "keep": KeepContacts}, &res); err != nil {
+		if err := c.readForPersona(ctx, imessagewire.MethodSearch, map[string]any{"query": a.Query, "limit": clamp(a.Limit, 20, 50),
+			"days": clamp(a.Days, 365, 3650)}, &res); err != nil {
 			return nil, errors.New(c.explain(err))
 		}
 		return hits{query: a.Query, list: res.Hits}, nil

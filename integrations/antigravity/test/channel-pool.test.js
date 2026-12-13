@@ -129,6 +129,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     return
   }
   if (msg.method === 'session/resume') {
+    if (process.env.GEMINI_API_KEY === 'isolated') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Session not found' } })
+      return
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: {} })
     return
   }
@@ -382,6 +386,34 @@ test('superseded channel_rev pool keeps running active turns and is reaped once 
 
   // Once idle, the superseded r1 pool is automatically reaped.
   await until('superseded r1 pool reaped after idle', () => events().some((e) => e.kind === 'exit' && e.pid === r1Pid))
+})
+
+test('a managed Gemini launcher can list and start models when the companion lacks the key', async (t) => {
+  const channel = {
+    id: 'gw-models', auth_mode: 'gemini-api-key', rev: 'r1',
+    env: { GOOGLE_GEMINI_BASE_URL: 'https://gateway.example.test', GEMINI_API_KEY: 'launcher-key', PERSONA_AGY_MODEL_PROVIDER: 'gemini' },
+  }
+  const { home, node, events } = await poolFixture(t, {
+    env: { PERSONA_AGY_MODEL_PROVIDER: 'gemini' },
+    fetchImpl: async (url, options) => {
+      assert.equal(url.origin, channel.env.GOOGLE_GEMINI_BASE_URL)
+      assert.equal(options.headers['x-goog-api-key'], channel.env.GEMINI_API_KEY)
+      return Response.json({ models: [{ name: 'models/gateway-special' }] })
+    },
+  })
+  const list = { launcher: 'agy', refresh: true }
+  await assert.rejects(node.peer.call('launchers.models', list), /GEMINI_API_KEY.*launcher/)
+  const { models } = await node.peer.call('launchers.models', { ...list, channel })
+  assert.deepEqual(models.map(m => m.id), ['gateway-special-high'])
+  const started = await node.peer.call('session.start', { cwd: home, channel, model: models[0].id })
+  assert.ok(started.session.session_id)
+  const runs = events().filter(e => e.kind === 'spawn')
+  assert.ok(runs.some(e => e.argv.includes('acp')))
+  assert.ok(runs.some(e => e.argv.includes('models')))
+  for (const run of runs) {
+    assert.equal(run.key, channel.env.GEMINI_API_KEY)
+    assert.equal(run.base, channel.env.GOOGLE_GEMINI_BASE_URL)
+  }
 })
 
 test('launchers.models isolates native OAuth catalog from managed channel catalog', async (t) => {
@@ -1543,4 +1575,84 @@ test('launchers.check cleans up checkTurns on authRecovery failure, avoids cold-
     writeFileSync(gate, 'go')
     await until('active turn finished', () => events().some(e => e.kind === 'prompt_done'))
   }
+})
+
+test('session.close handles post-archive closeSession auth failures, emits sessionsChanged, and releases idle non-default pool bindings (#29024)', { timeout: 15_000 }, async (t) => {
+  await t.test('resolves and notifies sessionsChanged when native session/close returns an auth error', async (t) => {
+    const { home, node, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    const started = await node.peer.call('session.start', { cwd: home, prompt: 'hello' })
+    const sid = started.session.session_id
+    await until('turn completed', () => events().some(e => e.kind === 'prompt_done'))
+    await until('session listed before close', () =>
+      (node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid))
+
+    const authCountBefore = events().filter(e => e.kind === 'rpc' && e.method === 'authenticate').length
+    const spawnsBefore = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    writeFileSync(join(home, 'fail-auth'), '1')
+
+    await node.peer.call('session.close', { session_id: sid })
+
+    await until('closed session removed from runtime.sessions', () =>
+      !(node.last('runtime.sessions')?.sessions || []).some(s => s.session_id === sid))
+    const authCountAfter = events().filter(e => e.kind === 'rpc' && e.method === 'authenticate').length
+    const spawnsAfter = events().filter(e => e.kind === 'spawn' && e.argv[0] === 'acp').length
+    assert.equal(authCountAfter, authCountBefore, 'session.close must use noSpawn:true and not trigger OAuth authenticate recovery')
+    assert.equal(spawnsAfter, spawnsBefore, 'session.close must never cold-spawn a replacement worker')
+  })
+
+  await t.test('releases idle non-default sessionPools binding on session.close', async (t) => {
+    const { home, node, runtime, events } = await poolFixture(t, {
+      sharedAcpIdleMs: 0,
+      sharedAcpMax: 2,
+      coldStartGateMs: 0,
+    })
+    const altCwd = join(home, 'alt-close-pool')
+    mkdirSync(altCwd)
+    const started = await node.peer.call('session.start', { cwd: altCwd, prompt: 'hi alt' })
+    const sid = started.session.session_id
+    await until('alt turn completed', () => events().some(e => e.kind === 'prompt_done'))
+    assert.equal(runtime._debugStats().poolCount, 2)
+
+    await node.peer.call('session.close', { session_id: sid })
+
+    // A later failed launchers.check on the same workspace pool exits the worker; because no live
+    // session remains bound in acpPool.sessionPools, cleanupAbortedSharedAcp must reap the pool entry.
+    await assert.rejects(
+      node.peer.call('launchers.check', { cwd: altCwd, prompt: 'exit_on_prompt' }),
+    )
+    assert.equal(runtime._debugStats().poolCount, 1, 'closed session must not pin non-default pool entry in acpPool.sessionPools')
+    assert.equal(runtime._debugStats().clientCount, 1, 'closed session must not pin non-default client in clients')
+  })
+})
+
+test('assistant checks the target channel without prompting or losing the source on refusal', async t => {
+  const { home, node, events } = await poolFixture(t)
+  const cwd = join(home, '.persona', 'assistant')
+  mkdirSync(cwd, { recursive: true })
+  const { session } = await node.peer.call('session.start', { cwd, assistant: true })
+  const session_id = session.session_id
+  const channel = id => ({ id, auth_mode: 'gemini-api-key', env: { GEMINI_API_KEY: id } })
+  const check = id => node.peer.call('session.check_resume', { session_id, channel: channel(id) })
+  await assert.rejects(check('isolated'), /Session not found/)
+  assert.deepEqual(await check('shared'), { loaded_session: session_id })
+  const resumed = events().filter(e => e.method === 'session/resume')
+  assert.equal(resumed.length, 2)
+  assert.ok(resumed.every(e => e.params.sessionId === toAgyId(session_id)))
+  assert.equal(events().filter(e => e.method === 'session/new').length, 1)
+  assert.ok(!events().some(e => e.method === 'session/prompt'))
+  await node.peer.call('session.send', { session_id, text: 'continue', assistant: true, channel: channel('shared') })
+  await until('target turn completed', () => events().some(e => e.kind === 'prompt_done'))
+  const prompt = events().find(e => e.method === 'session/prompt')
+  assert.equal(prompt.params.sessionId, toAgyId(session_id))
+  assert.equal(events().find(e => e.kind === 'spawn' && e.pid === prompt.pid).key, 'shared')
+  await node.peer.call('session.send', { session_id, text: 'back', assistant: true, native_channel: true })
+  await until('native turn completed', () => events().filter(e => e.kind === 'prompt_done').length === 2)
+  const back = events().filter(e => e.method === 'session/prompt').at(-1)
+  assert.equal(back.params.sessionId, toAgyId(session_id))
+  assert.equal(events().find(e => e.kind === 'spawn' && e.pid === back.pid).key, '')
+  assert.equal(events().filter(e => e.method === 'session/new').length, 1)
 })

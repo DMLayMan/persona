@@ -117,5 +117,11 @@
   "device_phone": "スマートフォン",
   "device_web": "別のブラウザ",
   "device_watch": "スマートウォッチ",
-  "device_other": "別のデバイス"
+  "device_other": "別のデバイス",
+  "avatar_toggle": "アバターを表示",
+  "avatar_label": "アバター",
+  "avatar_mode": "アバターの表示",
+  "avatar_mode_full": "全画面",
+  "avatar_mode_side": "並べて表示",
+  "avatar_mode_voice": "音声のみ"
 }

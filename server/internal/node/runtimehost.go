@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -82,7 +83,11 @@ type RuntimeHost struct {
 	// agyDesktop runs the Antigravity Desktop companion on macOS while Antigravity Desktop is running and autoCompanions is enabled (agydesktopbridge.go).
 	agyDesktop agyDesktopBridge
 	// opencode runs the opencode ACP companion when opencode is installed and autoCompanions is enabled (opencodebridge.go).
-	opencode       opencodeBridge
+	opencode opencodeBridge
+	// kiro runs the Kiro CLI companion when kiro-cli is installed and autoCompanions is enabled (kirobridge.go).
+	kiro kiroBridge
+	// cursorACP runs the in-process Cursor ACP runtime bridge when autoCompanions is enabled (cursoracp_bridge.go).
+	cursorACP      cursorACPBridgeState
 	autoCompanions bool
 	bgWG           sync.WaitGroup
 }
@@ -597,7 +602,9 @@ func (rh *RuntimeHost) startAutoCompanions() {
 		// Record any agy runner expected from a hot upgrade before accepting its hello.
 		rh.setAgyBridge(true)
 		rh.setOpencodeBridge(true)
+		rh.setKiroBridge(true)
 		rh.setAgyDesktopBridge(true)
+		rh.setCursorACPBridge(true)
 	}
 }
 
@@ -608,7 +615,9 @@ func (rh *RuntimeHost) stop() {
 
 // stopBridges stops every companion and engine bridge supervised by rh and waits for each loop to exit.
 func (rh *RuntimeHost) stopBridges() {
+	rh.stopCursorACPBridge("runtime host shutting down")
 	rh.setAgyDesktopBridge(false)
+	rh.setKiroBridge(false)
 	rh.setOpencodeBridge(false)
 	rh.setAgyBridge(false)
 	rh.stopPaseoBridge("runtime host shutting down")
@@ -690,6 +699,9 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 		}
 		if h.isOpencodeRuntime() {
 			rh.wakeOpencodeBridge()
+		}
+		if h.isKiroRuntime() {
+			rh.wakeKiroBridge()
 		}
 		rh.logger.Printf("runtime %s #%d left: %v", id, h.serial, err)
 	}
@@ -848,6 +860,37 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 			}
 		}
 	}
+	var yieldedKiro *runtimeConn
+	if !h.isDaemon() && isKiroRuntimeHello(hello) {
+		instance := rh.builtinKiroInstance()
+		if instance != "" && hello.Instance != instance {
+			// An external Kiro companion takes over from the built-in one: drain its calls, then replace it.
+			if !rh.kiro.takeover.TryLock() {
+				return false, &rpc.Error{Code: "runtime_conflict", Message: "another Kiro runtime is taking over"}
+			}
+			defer rh.kiro.takeover.Unlock()
+			if builtin, external := rh.kiroPeers(instance); builtin != nil && !external {
+				builtin.peer.SuspendCalls()
+				defer builtin.peer.ResumeCalls()
+				grace := rh.kiro.yieldGrace
+				if grace == 0 {
+					grace = kiroYieldGrace
+				}
+				drain, cancel := context.WithTimeout(ctx, grace)
+				builtin.waitAgyIdle(drain)
+				cancel()
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				yieldedKiro = builtin
+			}
+			preempt = func(old *runtimeConn, _ runtimeHello) bool {
+				old.mu.Lock()
+				defer old.mu.Unlock()
+				return old.hello.Instance == instance
+			}
+		}
+	}
 	stale, replacedSessions, err := rh.reg.registerHello(h, hello, rh.reservedID, preempt)
 	if err != nil {
 		return false, err
@@ -859,6 +902,8 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		rh.noteAgyDesktopHello(hello.Instance)
 	case hello.Runtime == opencodeRuntimeID && !h.isDaemon():
 		rh.noteOpencodeHello(hello.Instance)
+	case isKiroRuntimeHello(hello) && !h.isDaemon():
+		rh.noteKiroHello(hello.Instance)
 	}
 	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
 	if yieldedAgyDesktop != nil && !slices.Contains(stale, yieldedAgyDesktop) {
@@ -866,6 +911,9 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	}
 	if yieldedOpencode != nil && !slices.Contains(stale, yieldedOpencode) {
 		stale = append(stale, yieldedOpencode)
+	}
+	if yieldedKiro != nil && !slices.Contains(stale, yieldedKiro) {
+		stale = append(stale, yieldedKiro)
 	}
 	localAgy := !isBuiltinAgy && rh.localAgyAccount(h, hello)
 	h.mu.Lock()
@@ -901,6 +949,9 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	}
 	if !h.isDaemon() && isOpencodeRuntimeHello(hello) {
 		rh.wakeOpencodeBridge()
+	}
+	if !h.isDaemon() && isKiroRuntimeHello(hello) {
+		rh.wakeKiroBridge()
 	}
 	return false, nil
 }
@@ -959,7 +1010,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			if hello.Caps.Assistant {
 				features = append(features, "assistant_pids")
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
-					features = append(features, "assistant_command_gate")
+					features = append(features, "assistant_command_gate", "assistant_write_boundary")
 				}
 				if !updateOnly && h.inboxPolicy() {
 					features = append(features, "inbox_policy")
@@ -1052,14 +1103,15 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		}
 		assistant := p.Assistant && h.assistant() && !isDesktop
 		var isGuest bool
+		var guestKind string
 		var guestTools []string
 		if p.SessionID != "" {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return map[string]any{"tools": []proto.Tool{}}, nil
 			}
-			isGuest, _, _, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+			isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
 		}
-		if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || checkGuestTools(guestTools) != nil) {
+		if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil) {
 			return map[string]any{"tools": []proto.Tool{}}, nil
 		}
 		mcpSID := p.SessionID
@@ -1150,15 +1202,16 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
 		}
 		var isGuest bool
+		var guestKind string
 		var guestTools []string
 		if p.SessionID != "" {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return toolVisibilityDenied(), nil
 			}
-			isGuest, _, _, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+			isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
 		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
-		if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, p.Name)) {
+		if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) {
 			return toolVisibilityDenied(), nil
 		}
 		if !assistant && slices.Contains(callerTools, p.Name) && !owned {
@@ -1243,6 +1296,17 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
+	if event == "runtime.session_pids" {
+		if !h.isDaemon() {
+			var p struct {
+				PIDs map[string]int `json:"pids"`
+			}
+			if json.Unmarshal(params, &p) == nil {
+				rh.reg.setSessionPIDs(h, p.PIDs)
+			}
+		}
+		return
+	}
 	if event == "runtime.assistant_pids" {
 		var p struct {
 			PIDs map[string]int `json:"pids"`
@@ -1273,13 +1337,17 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
-	if event == "session.compaction.settled" {
+	if event == "session.compaction.settled" || event == "session.compaction.checkpoint" {
 		var p struct {
 			SessionID string `json:"session_id"`
 			Error     string `json:"error"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
-			rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			if event == "session.compaction.checkpoint" {
+				rh.reg.compactionCheckpoint(h, p.SessionID)
+			} else {
+				rh.reg.settleCompaction(h, p.SessionID, p.Error)
+			}
 		}
 		return
 	}
@@ -1339,7 +1407,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if bytes.Contains(params, []byte(`"fork"`)) {
 			forkDenied = runtimeForkDenied(params)
 		}
-		list := normalizeRuntimeSessionsWithForkDenied(h, p.Sessions, forkDenied)
+		list := n.normalizeRuntimeSessionsWithForkDenied(h, p.Sessions, forkDenied)
 		if cap(list) > 2*len(list)+8 { // the list shrank: keep no array of the old size
 			list = append(make([]proto.Session, 0, len(list)), list...)
 		}
@@ -1352,6 +1420,26 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if n == nil {
 			_ = rh.reg.reconcileLive()
 			return
+		}
+		if n.peer != nil {
+			observedModes := runtimeextras.ObservedModes(params)
+			for _, s := range list {
+				id, to := s.SessionID, observedModes[s.SessionID]
+				requested := n.assistantModeOf(id)
+				if !slices.Contains(permissionModes, to) || !slices.Contains(permissionModes, requested) || !n.runtimes.owns(h, id) {
+					continue
+				}
+				from, report := h.observedModes.Observe(id, requested, to,
+					requested == "auto" && to == proto.ModeBypass && n.autoDegradedOf(id))
+				if !report {
+					continue
+				}
+				if !slices.Contains(permissionModes, from) {
+					from = requested
+				}
+				_ = n.peer.Notify(proto.EventModeObserved, proto.ModeObservedEvent{SessionID: wireids.SessionID(id),
+					From: from, To: to, Requested: requested, Reason: proto.ModeObservedReasonDrift})
+			}
 		}
 		for _, id := range rh.reg.reconcileLive() {
 			n.pushLive(id, nil)
@@ -1414,16 +1502,18 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	p.Sessions = make([]extras, 0, rows)
 	if json.Unmarshal(params, &p) != nil {
 		unlisted, said := unlistedTranscripts(params)
-		return rowExtras{resumeArgvs(params), runtimeTranscripts(params), earlierTranscripts(params), runtimeCodexThreads(params), unlisted, said}
+		return rowExtras{resume: resumeArgvs(params), transcripts: runtimeextras.Transcripts(params, namesTranscript),
+			earlier: runtimeextras.EarlierTranscripts(params, namesTranscript, validID), threads: runtimeCodexThreads(params),
+			unlisted: unlisted, unlistedSaid: said}
 	}
 	x := rowExtras{resume: map[string][]string{}, transcripts: map[string]string{}, unlisted: unlistedSet(p.Unlisted), unlistedSaid: p.Unlisted != nil}
 	for _, s := range p.Sessions {
-		if resumable(s.SessionID, s.ResumeArgv) {
+		if runtimeextras.Resumable(s.SessionID, s.ResumeArgv, runtimeIDRe.MatchString) {
 			x.resume[s.SessionID] = s.ResumeArgv
 		}
 		if namesTranscript(s.SessionID, s.Transcript) {
 			x.transcripts[s.SessionID] = s.Transcript
-			if e := cleanEarlier(s.Transcript, s.Earlier); e != nil {
+			if e := runtimeextras.CleanEarlier(s.Transcript, s.Earlier, validID); e != nil {
 				if x.earlier == nil { // few rows name one: no map until a row does
 					x.earlier = map[string][]string{}
 				}
@@ -1440,41 +1530,8 @@ func runtimeRowExtras(params json.RawMessage, rows int) rowExtras {
 	return x
 }
 
-// resumeArgvs reads the resume_argv of a runtime.sessions push: how the terminal engine resumes a session the runtime
-// lists offline (a pi that ran in herdr, pi.go).
 func resumeArgvs(params json.RawMessage) map[string][]string {
-	var p struct {
-		Sessions []struct {
-			SessionID  string   `json:"session_id"`
-			ResumeArgv []string `json:"resume_argv"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &p) != nil {
-		return nil
-	}
-	out := map[string][]string{}
-	for _, s := range p.Sessions {
-		if resumable(s.SessionID, s.ResumeArgv) {
-			out[s.SessionID] = s.ResumeArgv
-		}
-	}
-	return out
-}
-
-// resumable: argv is a resume_argv the node takes for session id. A command, then its arguments; bounded, no empty
-// words.
-func resumable(id string, argv []string) bool {
-	if len(argv) == 0 || len(argv) > 16 || !runtimeIDRe.MatchString(id) {
-		return false
-	}
-	size := 0
-	for _, w := range argv {
-		size += len(w)
-		if w == "" || strings.ContainsAny(w, "\x00\n\r") {
-			return false
-		}
-	}
-	return size <= 4096
+	return runtimeextras.ResumeArgvs(params, runtimeIDRe.MatchString)
 }
 
 // packageOffer is the update a runtime gets in its hello reply (docs/integrations/runtimes.md "Auto-update"): this node's package of

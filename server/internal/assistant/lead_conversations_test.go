@@ -465,12 +465,12 @@ type directionRolePublicationStore struct {
 
 func (s *directionRolePublicationStore) PutSetting(ctx context.Context, key string, v any) error {
 	if key == settingsKey {
-		s.check(v.(Settings))
+		s.check(v.(storedSettings).Value())
 	}
 	return s.Store.PutSetting(ctx, key, v)
 }
 
-func TestDirectionRoleBaselinePrecedesLeaderPublication(t *testing.T) {
+func TestDirectionRoleBaselineFollowsLeaderCommit(t *testing.T) {
 	s, f := notesEnv(t)
 	ctx := context.Background()
 	superviseLeadTodo(t, s, "conv_side", "Keep the side work", "Kept")
@@ -487,13 +487,10 @@ func TestDirectionRoleBaselinePrecedesLeaderPublication(t *testing.T) {
 		checked = true
 		s.directions.mu.Lock()
 		d := s.directions.m["conv_side"]
-		role := ""
-		if d != nil {
-			role = d.RoleInEffect
-		}
+		moved := d != nil && d.RoleInEffect != ""
 		s.directions.mu.Unlock()
-		if role != "side" {
-			t.Errorf("new leader membership reached storage before its old-role baseline: %q", role)
+		if moved {
+			t.Error("old-role baseline moved before the leader commit")
 		}
 	}}
 	storeFn := func() Store { return wrapped }
@@ -501,8 +498,8 @@ func TestDirectionRoleBaselinePrecedesLeaderPublication(t *testing.T) {
 	if _, err := s.makeDirection(ctx, "conv_side", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if !checked {
-		t.Fatal("the leader settings write was not observed")
+	if record := s.directionOf("conv_side"); !checked || record == nil || record.RoleInEffect != "side" {
+		t.Fatal("the leader commit did not preserve the working conversation's side role")
 	}
 }
 
@@ -1071,5 +1068,53 @@ func TestLeadersListNotesAtNullWithoutNotes(t *testing.T) {
 	putNotesAnswer(t, s, `{"notes":"Readings: A.","notes_at":`+string(listed)+`}`, http.StatusOK)
 	if got := putNotesAnswer(t, s, `{"notes":"Readings: B.","notes_at":`+string(listed)+`}`, http.StatusConflict); got.Notes != "Readings: A." {
 		t.Fatalf("second editor: %+v", got)
+	}
+}
+
+func TestEndDirectionPreservesDisplayedTitle(t *testing.T) {
+	ctx := context.Background()
+	f := healthHub()
+	s := newTestService(t, f)
+	leadCustom := "lead-custom"
+	leadPrefixed := "lead-prefixed"
+	setSettings(t, s, func(v *Settings) {
+		v.MachineID = "server"
+		v.Main = "main-0"
+		v.Leaders = []string{leadCustom, leadPrefixed}
+	})
+	f.setSessions("server",
+		proto.Session{MachineID: "server", SessionID: "main-0", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{MachineID: "server", SessionID: leadCustom, Assistant: true, Status: proto.StatusIdle},
+		proto.Session{MachineID: "server", SessionID: leadPrefixed, Assistant: true, Status: proto.StatusIdle},
+	)
+
+	s.titleSet("server", leadCustom, "1206 | 探索 | 自编译与多机升级方案落地", titleAuto)
+	s.titleSet("server", leadPrefixed, "1206 | 探索 | ENFP成长追踪系统搭建", titleAuto)
+
+	if _, err := s.makeDirection(ctx, leadCustom, "", "", ""); err != nil {
+		t.Fatalf("makeDirection custom: %v", err)
+	}
+	if err := s.setDirectionName(ctx, leadCustom, "滚动升级", directionByUser); err != nil {
+		t.Fatalf("setDirectionName: %v", err)
+	}
+	if _, err := s.makeDirection(ctx, leadPrefixed, "", "", ""); err != nil {
+		t.Fatalf("makeDirection prefixed: %v", err)
+	}
+
+	mustEndDir(t, s, leadCustom)
+	mustEndDir(t, s, leadPrefixed)
+
+	titles, ok := s.conversationTitles()
+	if !ok {
+		t.Fatal("conversationTitles unavailable")
+	}
+	if got := titles[leadCustom]; got.title != "滚动升级" {
+		t.Fatalf("custom title after endDirection = %+v, want title=%q", got, "滚动升级")
+	}
+	if by, _ := s.titleOf(leadCustom); by != titleByUser {
+		t.Fatalf("custom title by after endDirection = %q, want %q", by, titleByUser)
+	}
+	if got := titles[leadPrefixed]; got.title != "ENFP成长追踪系统搭建" {
+		t.Fatalf("prefixed title after endDirection = %+v, want title=%q", got, "ENFP成长追踪系统搭建")
 	}
 }

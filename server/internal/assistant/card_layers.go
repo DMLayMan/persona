@@ -68,7 +68,7 @@ const (
 	cardPageAlert          = "page_alert"           // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
-	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
+	cardWeeklyReview       = "weekly_review"        // a saved weekly review notification
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
 	cardBriefFallback      = "brief_fallback"       // briefing_fallback.go: the briefing itself, when its run failed
 	cardNodeUpdateFailed   = "node_update_failed"   // main.go, nodeupdate.FailedNotice: an automatic update failed (#24921)
@@ -106,7 +106,7 @@ const (
 	cardScheduleLimitRetry = "schedule_limit_retry" // schedule_limit_retry.go
 	cardStaleTodoOwner     = "stale_todo_owner"     // stale_todo_owner.go: the configurable stale-to-do owner escalation (#25944)
 	cardOwnerAccepted      = "owner_accepted"       // supervise_review.go pushOwnerAccepted: work the owner asked for is accepted (#27015)
-	cardMemoryMerge        = "memory_merge"         // memory_merge.go
+	cardMemoryMerge        = "memory_merge"         // memorymerge_wire.go TellMerged (memorymerge/memory_merge.go)
 	cardCaptureSorted      = "capture_sorted"       // capture_sort.go
 	cardKBHistory          = "kb_history"           // kbhistory_service.go
 	cardUntagged           = "untagged"             // a push no source was named for
@@ -122,7 +122,7 @@ const (
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
 
 	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
-	cardHealthTellFailed     = "health_tell_failed"    // health_tell.go: isolated Health track unconfirmed failure; owner must inspect in person
+	cardHealthTellFailed     = "health_tell_failed"    // healthtell_wire.go: isolated Health track unconfirmed failure; owner must inspect in person
 	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
 	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
 	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings

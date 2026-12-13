@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -25,69 +26,11 @@ import (
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
 
-// Each tool call reads as one line: a verb and what it works on.
-func TestBotStepLines(t *testing.T) {
-	for _, c := range []struct{ tool, in, want string }{
-		{"Bash", `{"command":"go test ./...","description":"跑服务端测试"}`, "运行 · 跑服务端测试"},
-		{"Bash", `{"command":"sleep 60","run_in_background":true}`, "后台运行 `sleep 60`"},
-		{"Read", `{"file_path":"/a/feishu.go","offset":850,"limit":101}`, "读 `feishu.go` 第 850–950 行"},
-		{"Read", `{"file_path":"/a/feishu.go","offset":20}`, "读 `feishu.go` 第 20 行起"},
-		{"Read", `{"file_path":"/a/feishu.go"}`, "读 `feishu.go`"},
-		{"Edit", `{"file_path":"/a/b.go"}`, "改 `b.go`"},
-		{"Edit", `{"file_path":"/a/b.go","change":"add"}`, "新建 `b.go`"},
-		{"Write", `{"file_path":"/a/b.go"}`, "写入 `b.go`"},
-		{"Grep", `{"pattern":"botStep","path":"internal","glob":"*.go"}`, "搜 `botStep` 在 internal（&#42;.go）"},
-		{"Grep", `{"pattern":"x","glob":"*.go"}`, "搜 `x`（&#42;.go）"},
-		{"Glob", `{"pattern":"**/*.md"}`, "搜 `**/*.md`"},
-		{"Task", `{"description":"查代码","subagent_type":"Explore"}`, "派子任务 · 查代码（Explore）"},
-		{"TodoWrite", `{"todos":[{"content":"a","status":"completed"},{"content":"跑测试","activeForm":"正在跑测试","status":"in_progress"}]}`, "更新待办 · 正在跑测试"},
-		{"mcp__persona__phone_calendar_events", `{"start":"2026-01-01"}`, "查日历"},
-		{"mcp__persona__phone_contacts_search", `{"query":"张三"}`, "查通讯录 `张三`"},
-		{"mcp__persona__phone_reminders_list", `{}`, "查提醒事项"},
-		{"mcp__persona__phone_reminders_complete", `{"id":"r1"}`, "完成提醒 `r1`"},
-		{"mcp__persona__phone_reminders_create", `{"title":"买菜"}`, "加提醒 `买菜`"},
-		{"mcp__persona__phone_calendar_update_event", `{"id":"e1","start":"2026-11-12T15:00:00+08:00"}`, "改日程 `e1`"},
-		{"mcp__persona__phone_shortcuts_run", `{"name":"回家模式"}`, "运行快捷指令 `回家模式`"},
-		{"mcp__persona__phone_media_play", `{"query":"lofi"}`, "放音乐 `lofi`"},
-		{"mcp__persona__phone_maps_navigate", `{"name":"Cafe","latitude":31.2,"longitude":121.4}`, "在地图里导航 `Cafe`"},
-		{"mcp__persona__phone_maps_route", `{"name":"Cafe","latitude":31.2,"longitude":121.4,"mode":"walking"}`, "查路线 `Cafe`"},
-		{"mcp__persona__mail_search", `{"query":"发票"}`, "查邮件 `发票`"},
-		{"mcp__persona__mail_send", `{"to":"me@example.com"}`, "发邮件 `me@example.com`"},
-		{"mcp__persona__kb_search", `{"query":"周报"}`, "查知识库 `周报`"},
-		{"mcp__github__github_read", `{"url":"https://example.com/x"}`, "github_read `https://example.com/x`"},
-	} {
-		it := proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)}
-		if got := botStep("", it); got != c.want {
-			t.Errorf("%s %s: %q, want %q", c.tool, c.in, got, c.want)
-		}
-	}
-	// The agent message's titles keep the (verb, detail) split.
-	verb, detail := botStepParts(i18n.En, proto.Item{Kind: proto.KindToolUse, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a/x.go","offset":1,"limit":10}`)})
-	if verb != "Read" || detail != "x.go lines 1–10" {
-		t.Fatalf("%q %q", verb, detail)
-	}
-	for _, c := range []struct {
-		l              i18n.Lang
-		tool, in, want string
-	}{
-		{i18n.En, "Task", `{"description":"look","subagent_type":"Explore"}`, "Subtask · look (Explore)"},
-		{i18n.En, "Grep", `{"pattern":"x","path":"src/x_y","glob":"*.go"}`, "Search · x in src/x_y (*.go)"},
-		{"", "Task", `{"description":"查代码","subagent_type":"Explore"}`, "派子任务 · 查代码（Explore）"},
-		// An unknown tool goes by its name: one separator in the agent message's title.
-		{"", "mcp__x__github_read_file", `{"path":"abc_def"}`, "github_read_file · abc_def"},
-	} {
-		verb, detail := botStepParts(c.l, proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)})
-		if got := verb + " · " + detail; got != c.want { // as cotEvents joins them
-			t.Errorf("%s: %q, want %q", c.tool, got, c.want)
-		}
-	}
-}
-
 func TestBotStepAndStripContext(t *testing.T) {
-	if s := botStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
+	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
 		t.Fatalf("bash step %q", s)
 	}
-	if s := botStep("", proto.Item{Kind: proto.KindText}); s != "" {
+	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
 		t.Fatalf("text step %q", s)
 	}
 	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
@@ -592,7 +535,7 @@ func TestBusDeltasAreTakenTogether(t *testing.T) {
 // found, the answer's cut item read whole.
 func TestReadTurnOverTheBus(t *testing.T) {
 	f := newFakeHub().withMachine()
-	h := &pagedHub{fakeHub: f, page: 2, full: map[string]string{"a4": "the whole answer"}, items: []proto.Item{
+	h := &pagedHub{Hub: f, page: 2, full: map[string]string{"a4": "the whole answer"}, items: []proto.Item{
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "earlier"},
 		{ID: "u2", Seq: 2, Role: "user", Kind: proto.KindText, Text: "ours", ClientMsgID: "wechat-1"},
 		{ID: "t3", Seq: 3, Role: "assistant", Kind: proto.KindToolUse},
@@ -731,7 +674,7 @@ func TestBotTextInLanguages(t *testing.T) {
 		t.Fatal(got)
 	}
 	bash := proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./..."}`)}
-	if got := botStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
+	if got := turnread.BotStep(i18n.Ja, bash); got != "実行 `go test ./...`" {
 		t.Fatal(got)
 	}
 	if err := botAllowed(i18n.Ja, FeishuFeatures{}, botTarget{Kind: targetMain}); err == nil || !strings.Contains(err.Error(), "Larkボット") {
@@ -981,7 +924,7 @@ func TestHeldRunsNextTurnStartsItsCountsAgain(t *testing.T) {
 // slowReactHub is a fake hub on which putting the "OnIt" reaction on message slow takes a while (Feishu slow to
 // answer, as it is now and then).
 type slowReactHub struct {
-	*fakeHub
+	Hub
 	slow string
 }
 
@@ -993,7 +936,7 @@ func (h slowReactHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, 
 			time.Sleep(300 * time.Millisecond)
 		}
 	}
-	return h.fakeHub.AppCall(ctx, p)
+	return h.Hub.AppCall(ctx, p)
 }
 
 // Messages sent to the bot one right after another go into the conversation in the order they came, and the one
@@ -1011,7 +954,7 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 	})
 	f.answerApp(AppFeishu, FeishuUnreact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	st := &memStore{}
-	s := withSettings(t, f, New(Options{Hub: slowReactHub{fakeHub: f, slow: "om_1"}, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: slowReactHub{Hub: f, slow: "om_1"}, Store: func() Store { return st }, Logf: testLogf(t)}))
 	ctx := context.Background()
 	for _, m := range []struct{ id, text string }{{"om_1", "一"}, {"om_2", "二"}, {"om_3", "三"}} {
 		raw, _ := json.Marshal(map[string]any{"message": map[string]any{"message_id": m.id, "chat_id": "oc_1", "chat_type": "p2p",
@@ -1151,7 +1094,7 @@ func TestFeishuMessageNotHandledPassesTheTurnOn(t *testing.T) {
 
 // stuckHub is a fake hub on which downloading message stuck's picture does not answer until let go.
 type stuckHub struct {
-	*fakeHub
+	Hub
 	stuck   string
 	letGo   chan struct{}
 	pending chan struct{}
@@ -1170,7 +1113,7 @@ func (h stuckHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 			return nil, errors.New("too slow")
 		}
 	}
-	return h.fakeHub.AppCall(ctx, p)
+	return h.Hub.AppCall(ctx, p)
 }
 
 // A message stuck before it goes into the conversation (a picture slow to download) holds the next one up only so
@@ -1182,7 +1125,7 @@ func TestFeishuStuckMessageHoldsTheNextOnlySoLong(t *testing.T) {
 	f.answerApp(AppFeishu, FeishuReact, func(json.RawMessage) (any, error) { return map[string]any{"reaction_id": "rx"}, nil })
 	f.answerApp(AppFeishu, FeishuUnreact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	h := stuckHub{fakeHub: f, stuck: "om_pic", letGo: make(chan struct{}), pending: make(chan struct{})}
+	h := stuckHub{Hub: f, stuck: "om_pic", letGo: make(chan struct{}), pending: make(chan struct{})}
 	defer close(h.letGo)
 	st := &memStore{}
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
@@ -1208,7 +1151,7 @@ func TestFeishuStuckMessageHoldsTheNextOnlySoLong(t *testing.T) {
 // one answer still holds the first message's answer (#4746).
 func TestNewConversationsFirstMessageFoldedIsAnswered(t *testing.T) {
 	f := newFakeHub().withMachine()
-	h := &pagedHub{fakeHub: f, page: 3, items: []proto.Item{
+	h := &pagedHub{Hub: f, page: 3, items: []proto.Item{
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "first"},
 		{ID: "t2", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
 		{ID: "a3", Seq: 3, Role: "assistant", Kind: proto.KindText, Text: "first answer"},

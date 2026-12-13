@@ -200,13 +200,6 @@ class HttpAssistantManagement private constructor(
         if (failure.status == 409) ModelRoleSave.Conflict else throw failure
     }
 
-    override suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = try {
-        JsonCodec.decodeFromJsonElement(assistant("GET", "settings", "model-led-bundle"))
-    } catch (failure: HubFailure) {
-        if (failure.status == 404) null else throw failure
-    }
-    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
-        JsonCodec.decodeFromJsonElement(assistant("POST", "settings", "model-led-bundle", body = JsonCodec.encodeToJsonElement(request)))
     override suspend fun launchers(machineId: String): List<AgentLauncher> {
         require(machineId.isNotBlank())
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers")).list("launchers")
@@ -270,6 +263,20 @@ class HttpAssistantManagement private constructor(
             client = modelPickHttp,
         )
         return (answer["model_pick"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<persona.core.contracts.ModelPick>(it) } ?: pick
+    }
+    override suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean): persona.core.contracts.ModelPick {
+        require(session.sessionId.isNotBlank())
+        val answer = request(
+            method = "PUT",
+            segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model"),
+            body = buildJsonObject {
+                put("pinned", pinned)
+                if (session.machineId.isNotBlank()) put("machine_id", session.machineId)
+            },
+            client = modelPickHttp,
+        )
+        return (answer["model_pick"] as? JsonObject)?.let { JsonCodec.decodeFromJsonElement<persona.core.contracts.ModelPick>(it) }
+            ?: throw IllegalStateException("model_pick missing")
     }
     override suspend fun clearModelPick(session: SessionKey) {
         require(session.sessionId.isNotBlank())

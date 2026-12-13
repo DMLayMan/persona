@@ -4,7 +4,7 @@ import type { AgentTab, CoreTab } from "../settings-href";
 import { decodeURIComponentSafe } from "../uri";
 
 export const SETTINGS_CATEGORY_GROUPS = {
-  preferences: ["general", "appearance", "notifications", "shortcuts"],
+  preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
   intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
   capabilities: ["models", "agents", "repositories", "skills", "integrations"],
   system: ["devices", "hub", "labs"],
@@ -53,11 +53,12 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
 const ANCHORED_CATEGORIES = {
   general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "about-persona"],
   appearance: [
-    "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
+    "appearance", "theme", "text-size", "chat-width", "chat-composer-width", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
-    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
+    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
   ],
+  "interface-layout": ["interface-layout"],
   notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "extension-alerts"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
@@ -71,12 +72,14 @@ const ANCHORED_CATEGORIES = {
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
-    "orchestration-policy", "claude-interactive", "model-led-bundle", "triage", "triage-decide", "triage-auto-continue",
+    "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay",
+    "schedule-launcher-fallback",
+    "claude-interactive", "triage", "triage-decide", "triage-auto-continue",
     "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
-    "standing-authorizations",
+    "standing-authorizations", "assistant-write-boundary",
   ],
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
@@ -85,7 +88,7 @@ const ANCHORED_CATEGORIES = {
   ],
   agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
-  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp"],
+  skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],
   devices: ["devices", "this-browser", "hub-address", "computers", "install-app", "disconnect"],
   hub: ["hub-recovery", "hub-version", "hub-update", "hubs"],
@@ -113,7 +116,7 @@ function tabRoute(tab: string | null): SettingsV2Route | undefined {
 /** Read a Settings address after removing the app's base path. The page still owns its detail query parameters. */
 export function resolveSettingsV2Route(
   { pathname, search, hash }: Pick<URL, "pathname" | "search" | "hash">,
-  { taskWorkspace = false } = {},
+  { taskWorkspace = false, fallbackToGeneral = true } = {},
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
   const query = new URLSearchParams(search);
@@ -123,11 +126,14 @@ export function resolveSettingsV2Route(
   const anchor = /^[A-Za-z0-9_-]+$/.test(fragment) ? fragment : undefined;
 
   if (tab === "hub") {
-    if (query.get("page") === "recovery") return anchor ? { ...RECOVERY, anchor } : RECOVERY;
+    if (pathname === "/settings/hub/recovery" || query.get("page") === "recovery") {
+      return anchor ? { ...RECOVERY, anchor } : RECOVERY;
+    }
     if (anchor === "mirrors" || (!hash && query.has("manager"))) return { category: "integrations", anchor: "mirrors" };
   }
 
   const route = tabRoute(tab);
+  if (!fallbackToGeneral && !route && (tab || !anchor || !ANCHORS.has(anchor))) return null;
   const selected = route ?? { category: "general" };
   if (!anchor) return selected;
   if (tab === "task-workspace") {

@@ -13,11 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // codexArgs are app-server's own flags: the persona MCP server (its session is the conversation's key until the
@@ -30,11 +30,7 @@ func codexArgs(bin, key string, windows ...int) []string {
 func (n *Node) codexAssistantArgs(key, home, cwd string, windows ...int) ([]string, bool) {
 	personaMCPOnly := n.hubSupportsPersonaContracts()
 	args := codexArgsForHome(n.bin, key, home, !personaMCPOnly, windows...)
-	if assistantskills.WorkGuideReady(cwd) {
-		// A discovery in the current turn changes which original MCP tools Codex can call.
-		args = append(args, "-c", "features.mcp_tool_list_changed=true")
-	}
-	return args, personaMCPOnly
+	return append(args, "--enable", "mcp_tool_list_changed"), personaMCPOnly
 }
 
 // codexArgsForHome: windows[0] is a compact limit to pass (a managed launcher's declared one, #3066, capped for the
@@ -59,11 +55,7 @@ func codexArgsForHome(bin, key, home string, legacyMCP bool, windows ...int) []s
 		"-c", "shell_environment_policy.ignore_default_excludes=true",
 		// The assistant's memory is the one the app's "Memory" page shows, shared with Claude (codexMemoryPrompt); Codex's
 		// own (~/.codex/memories) is one store for every Codex on the machine, so it stays off here.
-		"-c", "features.memories=false",
-		// The ChatGPT apps of a ChatGPT sign-in (codex_apps: every connector of that account) are declared in full in
-		// every request, inside code mode's exec tool: measured at ~140k tokens of a ~195k request on one install, for
-		// tools the assistant never calls (it has Persona's own). Off here; the machine's own Codex keeps them (#10275).
-		"-c", "features.apps=false",
+		"--disable", "memories",
 	}
 	if len(windows) > 0 && windows[0] > 0 {
 		args = append(args, "-c", fmt.Sprintf("model_auto_compact_token_limit=%d", windows[0]))
@@ -72,6 +64,15 @@ func codexArgsForHome(bin, key, home string, legacyMCP bool, windows ...int) []s
 		return compat.CodexMCPAliases(args)
 	}
 	return args
+}
+
+// codexAppServerScript starts an unmanaged Codex for Assistant or model discovery.
+// An absolute executable bypasses the shell function that forwards the subcommand and configuration.
+func (n *Node) codexAppServerScript(name string) string {
+	if argv, ok := n.codexArgv(name); ok && len(argv) == 1 && filepath.IsAbs(argv[0]) {
+		return scriptPath(argv[0]) + ` app-server "$@"`
+	}
+	return codexShell(n.launcherForScript(name))
 }
 
 // codexShell runs the launcher with `codex` turned into `codex <its flags> app-server <ours>`: the launcher's
@@ -162,7 +163,7 @@ func (n *Node) codexAssistantCommand(shell, launcher string, args []string) *exe
 			script = codexShellRestoreEnv + script
 		}
 	} else {
-		script = codexShell(n.launcherForScript(launcher))
+		script = n.codexAppServerScript(launcher)
 	}
 
 	cmd := exec.Command(shell, append([]string{shellFlag(shell), script, "persona"}, args...)...)
@@ -201,6 +202,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
+	var catalog string
+	if id != "" {
+		catalog = n.launchCatalog(context.Background(), id, cwd, "", false)
+	}
 	procOrigin := execution.Origin
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
@@ -218,12 +223,19 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	compaction := n.assistantCompactionPolicy(launcher, cwd, "", execution)
 	args, personaMCPOnly := n.codexAssistantArgs(key, n.dir, cwd, compaction.codexLimit())
+	var writePolicy proto.AssistantWriteBoundary
+	if agent == "codex" && procOrigin != originInbox {
+		writePolicy = n.launchWritePolicy(context.Background(), id, execution)
+		if !writePolicy.IsZero() {
+			args = append(args, n.codexBoundaryArgs(key)...)
+		}
+	}
 	if instructions := n.assistantCompactInstructions(id); instructions != "" {
 		args = append(args, codexCompactPromptArgs(instructions)...)
 	}
 	var cmd *exec.Cmd
 	if agent == traexAgent {
-		args, personaMCPOnly = n.traexAssistantArgs(key, execution.Effort)
+		args, personaMCPOnly = n.traexAssistantArgs(key)
 		cmd = n.traexAssistantCommand(shell, launcher, args)
 	} else {
 		cmd = n.codexAssistantCommand(shell, launcher, args)
@@ -244,7 +256,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	// process, and a hot update hands it to the next one instead of stopping it.
 	var runner *runnerProcess
 	var proc atomic.Pointer[assistantProc]
-	if runner, err = n.prepareCodexRunner(key, agent); err != nil {
+	if runner, err = n.prepareCodexRunner(key, id, agent); err != nil {
 		return nil, err
 	}
 	defer runner.abort()
@@ -252,6 +264,12 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	gateEnv = runnerGateEnv(gateEnv, runner.endpoints().GateBase, n.gateProxyAddr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
+	if agent == "codex" {
+		cmd, err = n.confineCodexStart(writePolicy, cwd, cmd)
+		if err != nil {
+			return nil, err
+		}
+	}
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
 	instructions := instructionsDigest(cwd)
@@ -270,8 +288,8 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		born:       time.Now(), lastActive: time.Now(), model: execution, fingerprint: n.executionFingerprint(launcher, execution), procKey: n.processKey(launcher, execution),
-		instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
-		pidStart: assistantPIDStart(cmd)}
+		catalogDigest: catalog, instructions: instructions, personaMCPOnly: personaMCPOnly, categories: categories, origin: procOrigin,
+		pidStart: assistantPIDStart(cmd), writeLaunchPolicy: writePolicy}
 	proc.Store(p)
 	c := &codexConn{n: n, p: p, key: key, memDir: memDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}, files: map[string][]string{},
 		nameGates: nameGates, resumeSource: source}
@@ -292,10 +310,20 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		p.stop()
 		return nil, fmt.Errorf("%s（%s app-server）没有启动起来: %w", launcher, agent, err)
 	}
+	// A new thread receives its session ID in c.start.
+	if id == "" {
+		digest := n.launchCatalog(ctx, p.id, cwd, "", false)
+		p.mu.Lock()
+		p.catalogDigest = digest
+		p.mu.Unlock()
+	}
 	if !spare {
 		n.mu.Lock()
 		n.procs[p.id] = p
 		n.mu.Unlock()
+		if agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
+			n.recordWriteBoundaryStart(p.id, execution.IsMain, procOrigin == originInbox, writePolicy)
+		}
 	}
 	return p, nil
 }

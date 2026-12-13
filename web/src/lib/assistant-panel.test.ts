@@ -621,7 +621,7 @@ it("projects hub model quota metadata without disabling AGY", () => {
   const info = { launchers: [{ name: "agy", agent: "agy" }], unavailable: [], def: { provider: "agy" } } as AssistantLaunchers;
   const result = assistantPanel({ provider: "agy", source: "own" }, info, () => ({ list: {
     agent: "agy", models: [{ id: "gemini-4-carbon", name: "Carbon" }, { id: "gemini-4-neon-high", name: "Neon" }],
-    unavailable_models: { "gemini-4-carbon": "2026-12-03T06:58:00Z" },
+    unavailable_models: { "gemini-4-carbon": new Date(Date.now() + 3600_000).toISOString() },
   } }));
   expect(result.providers[0].unavailable).toBeUndefined();
   expect(result.providers[0].models?.[0].unavailable).toContain(t("ui-modelpanel.quota_exhausted"));
@@ -661,4 +661,49 @@ describe("resolveSpaceDispatchDefault", () => {
       effort: "low",
     });
   });
+});
+
+it("resolves a legacy misaligned agy variant pick (medium + xhigh) in assistantSetup and assistantPillView", () => {
+  const agyInfo: AssistantLaunchers = {
+    launchers: [{ name: "agy", agent: "agy", source: "agy", assistant: true }],
+    unavailable: [],
+  };
+  const agyCatalog: ModelList = {
+    list: {
+      agent: "agy",
+      models: [
+        { id: "gemini-test-neon-medium", name: "Gemini Test Neon (Medium)", efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" },
+        { id: "gemini-test-neon-xhigh", name: "Gemini Test Neon (XHigh)", efforts: ["low", "medium", "high", "xhigh"], default_effort: "xhigh" },
+      ],
+    },
+  };
+  const c = chat({
+    session: session({
+      agent: "agy",
+      launcher: "agy",
+      model: "gemini-test-neon-xhigh",
+      requested_model: "gemini-test-neon-medium",
+      effort: "xhigh",
+      model_pick: { launcher: "agy", model: "gemini-test-neon-medium", effort: "xhigh" },
+    }),
+  });
+  const setup = assistantSetup(c, agyInfo);
+  expect(setup).toEqual({ provider: "agy", model: "gemini-test-neon-xhigh", source: "pick" });
+  expect(assistantPillView(c, setup, agyInfo, agyCatalog)).toMatchObject({
+    engine: "agy",
+    model: "Gemini Test Neon",
+    effort: "xhigh",
+  });
+});
+
+it("keeps High disabled while its quota awaits verification", () => {
+  const info = { launchers: [{ name: "agy", agent: "agy" }], unavailable: [], def: { provider: "agy" } } as AssistantLaunchers;
+  const result = assistantPanel({ provider: "agy", source: "own" }, info, () => ({ list: {
+    agent: "agy", models: [{ id: "gemini-4-neon-high", name: "High" }, { id: "other", name: "Other" }],
+    unavailable_models: { "gemini-4-neon-high": "2026-12-03T06:58:00Z", other: null },
+    pending_quota_models: ["gemini-4-neon-high"],
+  } }));
+  const rows = result.providers[0].models;
+  expect(rows?.[0].unavailable).toBe(t("ui-modelpanel.quota_pending"));
+  expect(rows?.[1].unavailable).toBe(t("ui-modelpanel.quota_exhausted"));
 });
