@@ -266,7 +266,8 @@ type Settings struct {
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
 	// ConversationTopicsAuto enables automatic topic organization after settled turns. An unset preference is off.
-	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
+	ConversationTopicsAuto        *bool `json:"conversation_topics_auto,omitempty"`
+	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
 	// TasksKernel retains the old Labs preference for binary rollback.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 stores the original Labs preference for a pre-GA binary after rollback.
@@ -305,10 +306,16 @@ type Settings struct {
 	TimelineHighlights *bool `json:"timeline_highlights,omitempty"`
 	ReadableWorkRows   *bool `json:"readable_work_rows,omitempty"`
 	// CollaborationRoles opts this assistant into collaboration roles and compact handoff (#26447).
-	CollaborationRoles   *bool  `json:"collaboration_roles,omitempty"`
-	VisualAnswersDensity string `json:"visual_answers_density,omitempty"`
-	IntelligentUIV1      *bool  `json:"intelligent_ui_v1,omitempty"`
-	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
+	CollaborationRoles *bool `json:"collaboration_roles,omitempty"`
+	// WorkspaceCheckpointRewind enables the Labs trial of atomic workspace and conversation rewind from a turn's
+	// hidden-Git-ref checkpoint (default off).
+	WorkspaceCheckpointRewind *bool `json:"workspace_checkpoint_rewind,omitempty"`
+	// CollaborationRoleCatalog holds the owner's configured collaboration roles (Settings › Models). Empty: the
+	// generic @codeinsight / @dev / @fast / @review defaults.
+	CollaborationRoleCatalog []assistantwire.CollaborationRoleConfig `json:"collaboration_role_catalog,omitempty"`
+	VisualAnswersDensity     string                                  `json:"visual_answers_density,omitempty"`
+	IntelligentUIV1          *bool                                   `json:"intelligent_ui_v1,omitempty"`
+	VisualAnswersLane2B      *bool                                   `json:"visual_answers_lane2b,omitempty"`
 	// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264). nil is off (the default).
 	WorktreeBuildCache *bool `json:"worktree_build_cache,omitempty"`
 	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
@@ -364,7 +371,10 @@ type Settings struct {
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
-	WaitUntil *bool `json:"wait_until,omitempty"`
+	WaitUntil                      *bool `json:"wait_until,omitempty"`
+	AcceptGoalLandingCheck         *bool `json:"accept_goal_landing_check,omitempty"`
+	AcceptUnlandedFollowupRequired *bool `json:"accept_unlanded_followup_required,omitempty"`
+	HandoffRequiresStructure       *bool `json:"handoff_requires_structure,omitempty"`
 	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
 	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
@@ -690,6 +700,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	if collided {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
+	if !slices.Equal(previous.Leaders, v.Leaders) || previous.Main != v.Main || previous.BackgroundSupervisor != v.BackgroundSupervisor {
+		s.directions.seats.ProfileChanged(v.Main, v.BackgroundSupervisor, v.Leaders)
+	}
 	gateChanged = floor != deliveryGateOf(v)
 	notify = !slices.Equal(previous.ordinaryPins(), v.PinnedConversations)
 	if len(previous.Leaders) != len(v.Leaders) || slices.ContainsFunc(previous.Leaders, func(id string) bool { return !slices.Contains(v.Leaders, id) }) {
@@ -778,6 +791,24 @@ func (v Settings) promptWorkerSlimOn() bool {
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
 	return v.collaborationRolesOn()
+}
+
+func (s *Service) reversibleSettingsEnabled(ctx context.Context) bool {
+	v, ok := s.settingsLastGood(ctx)
+	return ok && s.autoApproveReversibleSettings(ctx, v)
+}
+
+func (s *Service) autoApproveReversibleSettings(ctx context.Context, v Settings) bool {
+	if v.AutoApproveReversibleSettings != nil {
+		return *v.AutoApproveReversibleSettings
+	}
+	return s.hello(ctx).Assistant.AutoApproveReversibleSettings
+}
+
+// workspaceCheckpointRewindOn is the Labs trial of atomic workspace and conversation rewind, off until the owner
+// turns it on.
+func (v Settings) workspaceCheckpointRewindOn() bool {
+	return v.WorkspaceCheckpointRewind != nil && *v.WorkspaceCheckpointRewind
 }
 
 // labsPreference distinguishes an omitted Labs preference from an explicit opt-out.
@@ -1218,7 +1249,8 @@ func keptSessions(v Settings, tasks []TaskView, links []TodoLink, leads, convs, 
 // its direction record names, else the assistant's (a leader not recorded yet, or the records unreadable). An ended
 // direction is no longer in assistant.leaders, so its conversation leaves the set.
 func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
-	if len(v.Leaders) == 0 {
+	spaces, _ := s.supervisors(ctx).Spaces(ctx)
+	if len(v.Leaders)+len(spaces) == 0 {
 		return nil
 	}
 	b := &s.directions
@@ -1246,6 +1278,10 @@ func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
 		out = append(out, SessionRef{MachineID: machine, SessionID: id})
 	}
 	b.mu.Unlock()
+	for _, seat := range spaces {
+		resolveIdx = append(resolveIdx, len(out))
+		out = append(out, SessionRef{SessionID: seat.ID})
+	}
 	for _, idx := range resolveIdx {
 		out[idx].MachineID = cmp.Or(s.conversationMachine(ctx, out[idx].SessionID, ""), v.MachineID)
 	}
@@ -1359,35 +1395,38 @@ type assistantView struct {
 	FoldRoutineRelayReplies bool `json:"fold_routine_relay_replies"`
 	MainBackgroundHoldsTurn bool `json:"main_background_holds_turn"`
 	// RecentTaskChats is in effect, like DoneNeedsDelivery.
-	RecentTaskChats              bool     `json:"recent_task_chats"`
-	WorkGuide                    bool     `json:"work_guide"`
-	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
-	AgentNotesDispatch           bool     `json:"agent_notes_dispatch"`
-	AgentNotesDispatchBytes      int      `json:"agent_notes_dispatch_bytes"`
-	AgentBackgroundSearch        bool     `json:"agent_background_search"`
-	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
-	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
-	TasksKernel                  bool     `json:"tasks_kernel"`
-	SettingsV2                   bool     `json:"settings_v2"`
-	TodosV2                      bool     `json:"todos_v2"`
-	TodosV2AutoSeen              string   `json:"todos_v2_auto_seen"`
-	TodosV2PendingReviewSLAHours int      `json:"todos_v2_pending_review_sla_hours"`
-	TodosV2CanWaitSLAHours       int      `json:"todos_v2_can_wait_sla_hours"`
-	TodosV2FoldChildren          bool     `json:"todos_v2_fold_children"`
-	TodosV2QuietHours            string   `json:"todos_v2_quiet_hours"`
-	TodosV2DigestWindowMinutes   int      `json:"todos_v2_digest_window_minutes"`
-	IntegrationsV2               bool     `json:"integrations_v2"`
-	AgentsHighlights             bool     `json:"agents_highlights"`
-	TimelineHighlights           bool     `json:"timeline_highlights"`
-	ReadableWorkRows             bool     `json:"readable_work_rows"`
-	CollaborationRoles           bool     `json:"collaboration_roles"`
-	VisualAnswersDensity         string   `json:"visual_answers_density"`
-	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
-	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
-	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
-	HealthStrengthAtlas          *bool    `json:"health_strength_atlas,omitempty"`
-	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
-	LabsSeen                     []string `json:"labs_seen"`
+	RecentTaskChats               bool                                    `json:"recent_task_chats"`
+	WorkGuide                     bool                                    `json:"work_guide"`
+	PromptRuntimeSlim             bool                                    `json:"prompt_runtime_slim"`
+	AgentNotesDispatch            bool                                    `json:"agent_notes_dispatch"`
+	AgentNotesDispatchBytes       int                                     `json:"agent_notes_dispatch_bytes"`
+	AgentBackgroundSearch         bool                                    `json:"agent_background_search"`
+	ConversationTopicsContext     bool                                    `json:"conversation_topics_context"`
+	ConversationTopicsAuto        bool                                    `json:"conversation_topics_auto"`
+	TasksKernel                   bool                                    `json:"tasks_kernel"`
+	SettingsV2                    bool                                    `json:"settings_v2"`
+	TodosV2                       bool                                    `json:"todos_v2"`
+	TodosV2AutoSeen               string                                  `json:"todos_v2_auto_seen"`
+	TodosV2PendingReviewSLAHours  int                                     `json:"todos_v2_pending_review_sla_hours"`
+	TodosV2CanWaitSLAHours        int                                     `json:"todos_v2_can_wait_sla_hours"`
+	TodosV2FoldChildren           bool                                    `json:"todos_v2_fold_children"`
+	TodosV2QuietHours             string                                  `json:"todos_v2_quiet_hours"`
+	TodosV2DigestWindowMinutes    int                                     `json:"todos_v2_digest_window_minutes"`
+	IntegrationsV2                bool                                    `json:"integrations_v2"`
+	AgentsHighlights              bool                                    `json:"agents_highlights"`
+	TimelineHighlights            bool                                    `json:"timeline_highlights"`
+	ReadableWorkRows              bool                                    `json:"readable_work_rows"`
+	CollaborationRoles            bool                                    `json:"collaboration_roles"`
+	WorkspaceCheckpointRewind     bool                                    `json:"workspace_checkpoint_rewind"`
+	CollaborationRoleCatalog      []assistantwire.CollaborationRoleConfig `json:"collaboration_role_catalog,omitempty"`
+	VisualAnswersDensity          string                                  `json:"visual_answers_density"`
+	IntelligentUIV1               bool                                    `json:"intelligent_ui_v1"`
+	VisualAnswersLane2B           bool                                    `json:"visual_answers_lane2b"`
+	WorktreeBuildCache            bool                                    `json:"worktree_build_cache"`
+	HealthStrengthAtlas           *bool                                   `json:"health_strength_atlas,omitempty"`
+	SidebarDerivedNav             bool                                    `json:"sidebar_derived_nav"`
+	LabsSeen                      []string                                `json:"labs_seen"`
+	AutoApproveReversibleSettings bool                                    `json:"auto_approve_reversible_settings"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
@@ -1431,7 +1470,10 @@ type assistantView struct {
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
 	// WaitUntil is in effect for execution-agent MCP discovery and calls.
-	WaitUntil bool `json:"wait_until"`
+	WaitUntil                      bool `json:"wait_until"`
+	AcceptGoalLandingCheck         bool `json:"accept_goal_landing_check"`
+	AcceptUnlandedFollowupRequired bool `json:"accept_unlanded_followup_required"`
+	HandoffRequiresStructure       bool `json:"handoff_requires_structure"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
@@ -1569,6 +1611,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
+		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
 		TasksKernel:                     true,
 		SettingsV2:                      true,
 		TodosV2:                         true,
@@ -1584,6 +1627,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TimelineHighlights:              v.timelineHighlightsOn(),
 		ReadableWorkRows:                settings.BoolOn(v.ReadableWorkRows),
 		CollaborationRoles:              v.collaborationRolesOn(),
+		WorkspaceCheckpointRewind:       v.workspaceCheckpointRewindOn(),
+		CollaborationRoleCatalog:        append([]assistantwire.CollaborationRoleConfig{}, v.CollaborationRoleCatalog...),
 		VisualAnswersDensity:            settings.VisualAnswersDensityMode(v.VisualAnswersDensity),
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
@@ -1609,6 +1654,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentTasks:                     v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                    v.TaskLessons != nil && *v.TaskLessons,
 		WaitUntil:                      v.WaitUntil != nil && *v.WaitUntil,
+		AcceptGoalLandingCheck:         v.AcceptGoalLandingCheck != nil && *v.AcceptGoalLandingCheck,
+		AcceptUnlandedFollowupRequired: v.AcceptUnlandedFollowupRequired != nil && *v.AcceptUnlandedFollowupRequired,
+		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,

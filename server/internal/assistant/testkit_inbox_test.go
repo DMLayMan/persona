@@ -657,7 +657,7 @@ type inboxMemStore struct {
 	done map[string]*time.Time
 	ids  map[string]int
 	fail error // InboxItems fails
-	down error // PutInboxItem fails (writeFails)
+	down error // PutInboxItem fails (inboxWriteFails)
 	feed []db.FeedRow
 }
 
@@ -841,8 +841,8 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	return b.doneDays(loc, connectors), nil
 }
 
-// writeFails makes every row write fail (on) or succeed again.
-func (s *inboxMemStore) writeFails(on bool) {
+// inboxWriteFails makes every row write fail (on) or succeed again.
+func inboxWriteFails(s *inboxMemStore, on bool) {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	s.down = nil
@@ -2356,11 +2356,7 @@ func runToolOn(s *Service, machine, self, name string, args any) (string, error)
 }
 
 // setQuietForTest makes quietModeOn answer on without the store; nil goes back to reading it.
-func (s *Service) setQuietForTest(on *bool) {
-	s.pushQuiet.mu.Lock()
-	s.pushQuiet.force = on
-	s.pushQuiet.mu.Unlock()
-}
+func (s *Service) setQuietForTest(on *bool) { s.pushQuiet.ForceForTest(on) }
 
 func pushQuietFor(t *testing.T, s *Service, on bool) {
 	t.Helper()

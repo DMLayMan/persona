@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -54,13 +55,13 @@ func (s *Service) canReviewLedger(ctx context.Context, self string, t Todo, v *S
 		return true
 	}
 	if v == nil || v.Supervisor == "" {
-		if t.Origin != cfg.Main && s.liveSideSupervisor(ctx, t.Origin) {
+		if t.Origin != cfg.Main && (s.supervisionRoleOf(ctx, t.Origin).IsLeader() || s.liveSideSupervisor(ctx, t.Origin)) {
 			return self == t.Origin
 		}
 		return isMain
 	}
 	sup := v.Supervisor
-	if s.isLeader(ctx, sup) {
+	if s.supervisionRoleOf(ctx, sup).IsLeader() {
 		if d, _, loaded := s.directionSnapshot(ctx, sup); loaded && d.Outside != nil {
 			// Legacy reporting-only assignments have no reviewer conversation; their reminders already go to main.
 			return isMain
@@ -68,7 +69,7 @@ func (s *Service) canReviewLedger(ctx context.Context, self string, t Todo, v *S
 	}
 	// An unassigned non-leader task (such as a main-chat task after main changed) belongs to the current main
 	// conversation alone.
-	if !v.assigned() && !s.isLeader(ctx, sup) && !s.isLeaderRef(sup) {
+	if !v.assigned() && !s.supervisionRoleOf(ctx, sup).IsLeader() && !s.isLeaderRef(sup) {
 		return isMain
 	}
 	if sup == self {
@@ -147,14 +148,15 @@ type taskReviewCall struct {
 	recommendedHasFollowUp bool
 }
 
-// checkTaskReviewParkAdmission applies the stricter supervisor-park gates. Agent-owned wait_until and old persisted
-// evidence do not pass through this entry point. A running turn is refused rather than awaited inside the review.
+// checkTaskReviewParkAdmission: the stricter supervisor-park gates on read evidence (never nil); a linked card the owner
+// has (verifyParkInteraction) is the wait itself. Agent wait_until and old evidence skip it; running turns are refused.
 func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Parked) error {
-	if p.Evidence == nil || !strings.EqualFold(p.Evidence.NextActor, nextActorExternal) {
-		return errors.New("parked is refused: evidence.next_actor must be external; use needs_user for owner action or rework for internal work")
-	}
-	if !parkEvidenceHasExternalObject(p.Evidence) {
-		return errors.New("parked is refused: no observable external object; name a source URL, sent contact, PR/deploy/event binding or runnable watch, not only a target label and clock")
+	s.fleet.mu.Lock()
+	c := s.fleet.interactions[p.Evidence.InteractionID]
+	ownerHasCard := p.Evidence.NextActor == "owner" && c != nil && c.told && !c.claimed
+	s.fleet.mu.Unlock()
+	if err := parkwatch.Admission(p.Evidence.NextActor, parkEvidenceHasExternalObject(p.Evidence), ownerHasCard); err != nil {
+		return err
 	}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
@@ -340,7 +342,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// Only a brand-new wait gets the draft/closed admission fact check. Reparking an existing round is the
 	// supervisor correcting a captured wait; the PR sweep fence owns terminal facts there and must not be refused.
 	if parkRequested && park.Evidence != nil && t.Supervision.parking() == nil {
-		warn, admitErr := s.admitPRWait(ctx, park.Evidence)
+		warn, admitErr := s.admitPRWait(ctx, park.Evidence, nil)
 		if admitErr != nil {
 			return "", admitErr
 		}
@@ -536,6 +538,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
+			return "", err
+		}
+		if err := s.acceptLandingGuards(ctx, t, a, a.Checks); err != nil { // deterministic landing guards, each off by default
 			return "", err
 		}
 	}
@@ -872,7 +877,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			judgedDone = v.State == reviewPending
 			wasNeedsUser = v.state(t) == reviewNeedsUser
 			if isMain && (v.Supervisor == "" || isFormerMain(s.settings(ctx), v.Supervisor) ||
-				!v.assigned() && !s.isLeader(ctx, v.Supervisor) && !s.isLeaderRef(v.Supervisor)) {
+				!v.assigned() && !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.isLeaderRef(v.Supervisor)) {
 				v.Supervisor = self // the main conversation takes over an old main conversation's task, not another conversation's
 			} else if v.Supervisor == "" {
 				v.Supervisor = t.Origin
@@ -1006,6 +1011,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if findingErr != nil {
 		return "", findingErr
+	}
+	if ledgerChanged && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
+		s.syncRolePipelineTaskReview(ctx, t, verdict, note, reviewedAt)
 	}
 	if parkTargetErr != nil {
 		return "", parkTargetErr
@@ -1242,7 +1250,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			conclusion.Note = ""
 		}
 		// One that can wait is held for the next briefing: no card and no push now (#4930, decision_wait.go).
-		escalates := !isMain && (background || s.isLeader(ctx, v.Supervisor) || s.sideSupervisor(ctx, s.settings(ctx), v.Supervisor)) // the main conversation hears of it too
+		escalates := !isMain && (background || s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() || s.sideSupervisor(ctx, v.Supervisor)) // the main conversation hears of it too
 		conclusion.ForBriefing = held
 		if held && escalates {
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
@@ -1262,7 +1270,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		// A leader's or the background supervisor's: the main conversation hears of it too (supervise_leader.go); of one
 		// that is held, when it is pushed.
 		if !held && escalates {
-			s.escalateToMain(t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend)
+			s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend)
 		}
 		// A recommendation is also pushed to their phone, whose OK takes it (todo_ask.go), with the bot on or off. The hub
 		// taking the push does not say a device got it, nor that the app shows its OK: without a card the supervisor still

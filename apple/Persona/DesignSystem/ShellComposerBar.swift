@@ -40,6 +40,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// What the voice button says to VoiceOver: what its tap does here (#9887 one button, `VoiceEntry.iconLabel`); nil,
     /// Voice Chat.
     var voiceLabel: String? = nil
+    /// The page holds the composer (a new conversation's start under way, #31254): dictation's ↑ keeps the words in the
+    /// draft and sends nothing (`sendDictated`).
+    var sendPaused = false
     /// What the model button says, ChatGPT's "6.1 Sol Medium": the model, then the effort (`SessionModes.composerTitle`);
     /// nil: no button. Its menu says what needs saying about the permission mode (Allow Everything), not the button (#1117).
     var modesTitle: SessionModes.ComposerTitle?
@@ -362,7 +365,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .accessibilityHidden(true)
             }
         }
-        .background { if ScreenProbe.enabled { ComposerLinesProbe(maximumLines: maximumLines, viewport: viewportHeight, line: lineHeight) } }
+        .background {
+            if ScreenProbe.enabled && ComposerLinesProbe.enabled {
+                ComposerLinesProbe(maximumLines: maximumLines, viewport: viewportHeight, line: lineHeight)
+            }
+        }
         #endif
         .animation(Theme.Motion.state, value: offersEnlarge)
         .onChange(of: focused.wrappedValue) { _, wants in
@@ -451,6 +458,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 }
             }
             .lineLimit(expanded ? 1...maximumLines : 1...1)
+            #if DEBUG || PERF_SIGNPOST
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                ChatBaseline.count("committedWidth")
+            }
+            #endif
             // Grown taller, the field must not stay scrolled down a line (#909, TextViewScroll).
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
                 #if os(iOS)
@@ -513,10 +525,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                            onFailure: focusOnFailure ? { focused.wrappedValue = true } : nil)
     }
 
-    /// ↑ on the bar, once the words are in the draft: sent as the card's send would, unless there is nothing to send
-    /// or the main conversation cannot take it yet (the draft waits, `gate`).
-    private func sendDictated() -> Bool {
-        guard gate == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments else { return false }
+    /// ↑ on the bar, once the words are in the draft: sent as the card's send would, unless there is nothing to send,
+    /// the page holds the composer (`sendPaused`) or the main conversation cannot take it yet (`gate`); the draft waits.
+    /// Not private: the page-hold tests call it on a bar (`StarterCallTests`).
+    func sendDictated() -> Bool {
+        guard DictationSend.sends(paused: sendPaused, gated: gate != nil, text: text, attachments: hasAttachments) else { return false }
         send()
         return true
     }
@@ -547,7 +560,17 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 .lineLimit(maximumLines + 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
+                .onGeometryChange(for: CGFloat.self) { geometry in
+                    #if DEBUG || PERF_SIGNPOST
+                    ChatBaseline.count("textMeasurement")
+                    #endif
+                    return geometry.size.height
+                } action: { height in
+                    #if DEBUG || PERF_SIGNPOST
+                    ChatBaseline.count("heightPublication")
+                    #endif
+                    textHeight = height
+                }
             Text(verbatim: " ").fixedSize()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { lineHeight = $0 }
         }
@@ -927,6 +950,15 @@ struct ComposerModelLabel: View {
     }
 }
 
+/// Whether ↑ on the dictation bar sends (`ShellComposerBar`'s): not while the page holds the composer (`sendPaused`, a new
+/// conversation's start under way, #31254) or the main conversation cannot answer yet (`gate`), and only with something
+/// to send. Not the bar's `canSend`: that was read before the words reached the draft. Not sent, the words stay there.
+nonisolated enum DictationSend {
+    static func sends(paused: Bool, gated: Bool, text: String, attachments: Bool) -> Bool {
+        !paused && !gated && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments)
+    }
+}
+
 /// The box's two shapes in one layout (#7278), so + and the mic (voice and stop too) are each one view that moves with
 /// the box as it opens and closes, in the box's own motion, rather than one leaving and another arriving. Subviews: the
 /// field (with the quotes over it), what sits at the box's leading corner, what sits at its trailing corner. The line: the
@@ -945,10 +977,16 @@ private struct ComposerBoxLayout: Layout {
     var rowBottom: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(proposal, subviews).size
+        #if DEBUG || PERF_SIGNPOST
+        ChatBaseline.count("proposal")
+        #endif
+        return arrange(proposal, subviews).size
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        #if DEBUG || PERF_SIGNPOST
+        ChatBaseline.count("placement")
+        #endif
         for (subview, frame) in zip(subviews, arrange(ProposedViewSize(bounds.size), subviews).frames) {
             subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
         }
@@ -963,6 +1001,9 @@ private struct ComposerBoxLayout: Layout {
             let width = proposal.width ?? rowLeading + lead.width + rowGap + trailing.sizeThatFits(.unspecified).width + rowTrailing
             let trail = trailing.sizeThatFits(ProposedViewSize(width: max(0, width - rowLeading - lead.width - rowGap - rowTrailing), height: nil))
             let row = max(lead.height, trail.height)
+            #if DEBUG || PERF_SIGNPOST
+            ChatBaseline.count("fieldFit")
+            #endif
             let top = field.sizeThatFits(ProposedViewSize(width: width, height: proposal.height.map { max(0, $0 - row - rowBottom) }))
             let middle = top.height + row / 2
             return (CGSize(width: width, height: top.height + row + rowBottom), [
@@ -974,6 +1015,9 @@ private struct ComposerBoxLayout: Layout {
         let trail = trailing.sizeThatFits(.unspecified)
         let sides = lead.width + spacing + spacing + trail.width
         let room = proposal.width.map { max(0, $0 - sides) }
+        #if DEBUG || PERF_SIGNPOST
+        ChatBaseline.count("fieldFit")
+        #endif
         let line = field.sizeThatFits(ProposedViewSize(width: room, height: proposal.height))
         let width = proposal.width ?? sides + line.width
         let height = max(lead.height, line.height, trail.height)
@@ -1189,6 +1233,7 @@ private struct ComposerPageEditor: View {
 /// that the composer shows whole lines while typing (#3703). Read from the text's line fragments (TextKit 2 only:
 /// asking a TextKit 2 view for its layout manager would turn it into a TextKit 1 one).
 private struct ComposerLinesProbe: View {
+    static let enabled = UserDefaults.standard.bool(forKey: "probeComposerWholeLines")
     var maximumLines: Int
     var viewport: CGFloat
     var line: CGFloat
